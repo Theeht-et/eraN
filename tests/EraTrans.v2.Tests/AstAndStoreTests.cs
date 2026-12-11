@@ -31,6 +31,26 @@ public sealed class AstAndStoreTests
     }
 
     [Fact]
+    public void ExtractPlaceholderSignature_AllowsTernaryBranchTextTranslation_WhileProtectingConditionAndNestedPlaceholders()
+    {
+        string orig = @"[\@ 降順ソート ? 降順 # 昇順\@]";
+        string validTr = @"[\@ 降順ソート ? 降序 # 升序\@]";
+        string badCond = @"[\@ OTHER ? 降序 # 升序\@]";
+        string missingBranch = @"[\@ 降順ソート ? 降序\@]";
+
+        Assert.Equal(AstExtractor.ExtractPlaceholderSignature(orig), AstExtractor.ExtractPlaceholderSignature(validTr));
+        Assert.NotEqual(AstExtractor.ExtractPlaceholderSignature(orig), AstExtractor.ExtractPlaceholderSignature(badCond));
+        Assert.NotEqual(AstExtractor.ExtractPlaceholderSignature(orig), AstExtractor.ExtractPlaceholderSignature(missingBranch));
+
+        string nestedOrig = @"\@ FLAG:1 ? %CALLNAME:MASTER%は強い # まだ弱い\@";
+        string nestedValid = @"\@ FLAG:1 ? %CALLNAME:MASTER%很强 # 还很弱\@";
+        string nestedDropped = @"\@ FLAG:1 ? 很强 # 还很弱\@";
+
+        Assert.Equal(AstExtractor.ExtractPlaceholderSignature(nestedOrig), AstExtractor.ExtractPlaceholderSignature(nestedValid));
+        Assert.NotEqual(AstExtractor.ExtractPlaceholderSignature(nestedOrig), AstExtractor.ExtractPlaceholderSignature(nestedDropped));
+    }
+
+    [Fact]
     public void EndToEnd_ExtractCallGraph_FoldBranches_Commit_AndExportOverlay()
     {
         string root = Path.Combine(Path.GetTempPath(), $"era_e2e_{Guid.NewGuid():N}");

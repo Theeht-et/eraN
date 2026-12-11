@@ -108,6 +108,9 @@ public sealed partial class AstExtractor
     [GeneratedRegex(@"""[^""]*""")]
     private static partial Regex QuotedLiteralInPlaceholderRegex();
 
+    [GeneratedRegex(@"%[^%]+%|\{[^}]+\}")]
+    private static partial Regex NestedPlaceholderRegex();
+
     [GeneratedRegex(@"^@([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)")]
     private static partial Regex FuncDefRegex();
 
@@ -1077,6 +1080,43 @@ public sealed partial class AstExtractor
         var matches = PlaceholderRegex().Matches(text);
         if (matches.Count == 0) return string.Empty;
         return string.Join("|", matches
+            .Select(m => NormalizePlaceholderToken(m.Value))
+            .OrderBy(v => v, StringComparer.Ordinal));
+    }
+
+    private static string NormalizePlaceholderToken(string token)
+    {
+        if (token.StartsWith(@"\@", StringComparison.Ordinal) && token.EndsWith(@"\@", StringComparison.Ordinal) && token.Length >= 4)
+        {
+            string inner = token[2..^2];
+            int qIdx = inner.IndexOf('?');
+            if (qIdx >= 0)
+            {
+                string cond = inner[..qIdx].Trim();
+                string rest = inner[(qIdx + 1)..];
+                int hashIdx = rest.IndexOf('#');
+                if (hashIdx >= 0)
+                {
+                    string tNested = ExtractNestedPlaceholders(rest[..hashIdx]);
+                    string fNested = ExtractNestedPlaceholders(rest[(hashIdx + 1)..]);
+                    return $@"\@{cond}?{tNested}#{fNested}\@";
+                }
+                else
+                {
+                    string tNested = ExtractNestedPlaceholders(rest);
+                    return $@"\@{cond}?{tNested}\@";
+                }
+            }
+        }
+
+        return QuotedLiteralInPlaceholderRegex().Replace(token, "\"\"");
+    }
+
+    private static string ExtractNestedPlaceholders(string branch)
+    {
+        var nested = NestedPlaceholderRegex().Matches(branch);
+        if (nested.Count == 0) return string.Empty;
+        return string.Join(",", nested
             .Select(m => QuotedLiteralInPlaceholderRegex().Replace(m.Value, "\"\""))
             .OrderBy(v => v, StringComparer.Ordinal));
     }
