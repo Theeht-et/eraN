@@ -2,6 +2,12 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using EraTrans.Core.Models;
+using MinorShift.Emuera.Analysis;
+using MinorShift.Emuera.Runtime.Script.Data;
+using MinorShift.Emuera.Runtime.Script.Statements;
+using MinorShift.Emuera.Runtime.Script.Statements.Expression;
+using MinorShift.Emuera.Runtime.Script.Statements.Function;
+using MinorShift.Emuera.Runtime.Utils;
 
 namespace EraTrans.Emuera;
 
@@ -46,6 +52,50 @@ public sealed partial class AstExtractor
 
     private static readonly string[] EntryPrefixes = ["EVENT", "COM", "ABLUP", "SHOW_", "USER", "SYSTEM_"];
 
+    private static readonly HashSet<string> SkippedCsvFiles = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "_REPLACE", "VARIABLESIZE", "_DEFAULT", "_FIXED"
+    };
+
+    private static readonly HashSet<FunctionCode> StandardPrintCodes =
+    [
+        FunctionCode.PRINT, FunctionCode.PRINTL, FunctionCode.PRINTW,
+        FunctionCode.PRINTC, FunctionCode.PRINTLC,
+        FunctionCode.PRINTK, FunctionCode.PRINTKL, FunctionCode.PRINTKW,
+        FunctionCode.PRINTD, FunctionCode.PRINTDL, FunctionCode.PRINTDW,
+        FunctionCode.PRINTFORM, FunctionCode.PRINTFORML, FunctionCode.PRINTFORMW,
+        FunctionCode.PRINTFORMC, FunctionCode.PRINTFORMLC,
+        FunctionCode.PRINTFORMK, FunctionCode.PRINTFORMKL, FunctionCode.PRINTFORMKW,
+        FunctionCode.PRINTFORMD, FunctionCode.PRINTFORMDL, FunctionCode.PRINTFORMDW,
+        FunctionCode.PRINTPLAIN, FunctionCode.PRINTPLAINFORM,
+        FunctionCode.PRINTSINGLE, FunctionCode.PRINTSINGLEFORM,
+        FunctionCode.REUSELASTLINE, FunctionCode.DRAWLINEFORM
+    ];
+
+    private static readonly HashSet<FunctionCode> PrintButtonCodes =
+    [
+        FunctionCode.PRINTBUTTON, FunctionCode.PRINTBUTTONC, FunctionCode.PRINTBUTTONLC
+    ];
+
+    private static readonly HashSet<FunctionCode> HtmlPrintCodes =
+    [
+        FunctionCode.HTML_PRINT, FunctionCode.HTML_PRINT_ISLAND
+    ];
+
+    private static readonly HashSet<FunctionCode> PrintDataCodes =
+    [
+        FunctionCode.PRINTDATA, FunctionCode.PRINTDATAL, FunctionCode.PRINTDATAW,
+        FunctionCode.PRINTDATAK, FunctionCode.PRINTDATAKL, FunctionCode.PRINTDATAKW,
+        FunctionCode.PRINTDATAD, FunctionCode.PRINTDATADL, FunctionCode.PRINTDATADW,
+        FunctionCode.STRDATA
+    ];
+
+    private static readonly HashSet<FunctionCode> DataSubLineCodes =
+    [
+        FunctionCode.DATA, FunctionCode.DATAFORM, FunctionCode.DATALIST,
+        FunctionCode.ENDLIST, FunctionCode.ENDDATA
+    ];
+
     [GeneratedRegex(@"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")]
     private static partial Regex JapaneseCharRegex();
 
@@ -58,10 +108,10 @@ public sealed partial class AstExtractor
     [GeneratedRegex(@"^@([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)")]
     private static partial Regex FuncDefRegex();
 
-    [GeneratedRegex(@"^(?:CALL|CALLFORM|JUMP|JUMPFORM|TRYCALL|TRYCALLFORM|TRYCCALL|TRYCCALLFORM|CALLEVENT)\s+([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(?:CALL|CALLFORM|JUMP|JUMPFORM|TRYCALL|TRYCALLFORM|TRYCCALL|TRYCCALLFORM|TRYJUMP|TRYJUMPFORM|CALLEVENT|CALLF|CALLFORMF)\s+([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)", RegexOptions.IgnoreCase)]
     private static partial Regex CallTargetRegex();
 
-    [GeneratedRegex(@"^(PRINT(?:FORM|FORMW|FORML|FORMLC|W|L|C|S|V|D|K|DATA|DATAL)?|HTML_PRINT|PRINTBUTTON|DRAWLINEFORM|REUSELASTLINE)\b(.*)$", RegexOptions.IgnoreCase)]
+    [GeneratedRegex(@"^(PRINT(?:FORM|FORMW|FORML|FORMLC|PLAINFORM|PLAIN|SINGLEFORM|SINGLE|BUTTONLC|BUTTONC|BUTTON|W|L|C|S|V|D|K|DATA|DATAL)?|HTML_PRINT|DRAWLINEFORM|REUSELASTLINE|DATAFORM|DATA)\b(.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex PrintCmdRegex();
 
     static AstExtractor()
@@ -77,53 +127,477 @@ public sealed partial class AstExtractor
         string erbRoot = ResolveSubDir(gameDirectory, "ERB");
         string csvRoot = ResolveSubDir(gameDirectory, "CSV");
 
-        var funcDefs = new Dictionary<string, (string RelFile, List<(int LineNo, string Line)> Lines)>(StringComparer.OrdinalIgnoreCase);
-        var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+        var outFuncs = new List<ExtractedFunction>();
+        var outItems = new List<ExtractedItem>();
 
-        if (Directory.Exists(erbRoot))
+        bool astSucceeded = false;
+        if (Directory.Exists(erbRoot) && Directory.Exists(csvRoot))
         {
-            foreach (string file in Directory.EnumerateFiles(erbRoot, "*.erb", new EnumerationOptions { RecurseSubdirectories = true, MatchCasing = MatchCasing.CaseInsensitive }))
+            astSucceeded = TryExtractWithEmueraAst(gameDirectory, erbRoot, outFuncs, outItems);
+        }
+
+        if (!astSucceeded && Directory.Exists(erbRoot))
+        {
+            ExtractErbWithRegexFallback(gameDirectory, erbRoot, outFuncs, outItems);
+        }
+
+        if (Directory.Exists(csvRoot))
+        {
+            ExtractCsvEntries(gameDirectory, csvRoot, outItems);
+        }
+
+        return new ExtractionBundle(outFuncs, outItems);
+    }
+
+    private bool TryExtractWithEmueraAst(
+        string gameDirectory,
+        string erbRoot,
+        List<ExtractedFunction> outFuncs,
+        List<ExtractedItem> outItems)
+    {
+        bool inspected = false;
+        var lineCache = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
+
+        string[] GetLines(string fullPath)
+        {
+            if (!lineCache.TryGetValue(fullPath, out var lines))
             {
-                string rel = Path.GetRelativePath(gameDirectory, file).Replace('\\', '/');
-                string curFunc = $"__TOPLEVEL__:{rel}";
-                funcDefs[curFunc] = (rel, new List<(int, string)>());
-                callEdges.TryAdd(curFunc, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                lines = File.Exists(fullPath) ? ReadGameLines(fullPath) : [];
+                lineCache[fullPath] = lines;
+            }
+            return lines;
+        }
 
-                string[] lines = ReadGameLines(file);
-                for (int i = 0; i < lines.Length; i++)
+        string ResolveErbFullPath(ScriptPosition? pos)
+        {
+            if (pos == null || string.IsNullOrEmpty(pos.Value.Filename))
+                return string.Empty;
+
+            string rawPath = pos.Value.Filename.Replace('\\', Path.DirectorySeparatorChar);
+            if (Path.IsPathRooted(rawPath) && File.Exists(rawPath))
+                return rawPath;
+
+            string trimmed = rawPath.TrimStart(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+            string fromRoot = Path.DirectorySeparatorChar + trimmed;
+            if (File.Exists(fromRoot))
+                return fromRoot;
+
+            string fullPath = Path.Combine(erbRoot, trimmed);
+            if (!File.Exists(fullPath))
+                fullPath = ResolveCaseInsensitivePath(erbRoot, trimmed);
+            return fullPath;
+        }
+
+        string GetRawLine(ScriptPosition? pos)
+        {
+            if (pos == null || pos.Value.LineNo <= 0)
+                return string.Empty;
+
+            string fullPath = ResolveErbFullPath(pos);
+            if (string.IsNullOrEmpty(fullPath))
+                return string.Empty;
+
+            var lines = GetLines(fullPath);
+            int idx = pos.Value.LineNo - 1;
+            return idx >= 0 && idx < lines.Length ? lines[idx] : string.Empty;
+        }
+
+        string GetRelFile(ScriptPosition? pos)
+        {
+            string fullPath = ResolveErbFullPath(pos);
+            if (string.IsNullOrEmpty(fullPath))
+                return string.Empty;
+
+            return Path.GetRelativePath(gameDirectory, fullPath).Replace('\\', '/');
+        }
+
+        EmueraAnalyzer.AnalyzeAndInspect(gameDirectory, (_, _, labelDic, _) =>
+        {
+            if (labelDic == null)
+                return;
+
+            var allLabels = labelDic.GetAllLabels(false);
+            if (allLabels.Count == 0)
+                return;
+
+            inspected = true;
+
+            var funcMeta = new Dictionary<string, (string RelFile, int LineCount, bool IsEvent)>(StringComparer.OrdinalIgnoreCase);
+            var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (var label in allLabels)
+            {
+                string fn = label.LabelName;
+                string rel = GetRelFile(label.Position);
+                callEdges.TryAdd(fn, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+                int count = 1;
+                LogicalLine? cur = label.NextLine;
+                while (cur != null && cur is not NullLine && cur is not FunctionLabelLine)
                 {
-                    string raw = lines[i];
-                    string s = raw.Trim();
-                    if (s.StartsWith(';'))
+                    count++;
+                    if (cur is InstructionLine instr)
                     {
-                        funcDefs[curFunc].Lines.Add((i + 1, raw));
+                        CollectCallTargets(instr, callEdges[fn], GetRawLine(instr.Position));
+                    }
+                    cur = cur.NextLine;
+                }
+
+                if (funcMeta.TryGetValue(fn, out var existing))
+                {
+                    funcMeta[fn] = (existing.RelFile, existing.LineCount + count, existing.IsEvent || label.IsEvent);
+                }
+                else
+                {
+                    funcMeta[fn] = (rel, count, label.IsEvent);
+                }
+            }
+
+            var reachable = ComputeReachableFunctions(funcMeta.Keys, callEdges, fn => funcMeta[fn].IsEvent);
+
+            foreach (var (fn, (rel, lineCount, _)) in funcMeta)
+            {
+                bool isReach = reachable.Contains(fn);
+                outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ClassifyTier(rel, isReach), lineCount));
+            }
+
+            foreach (var label in allLabels)
+            {
+                string fn = label.LabelName;
+                string rel = GetRelFile(label.Position);
+                bool isReach = reachable.Contains(fn);
+                TranslationTier ftier = ClassifyTier(rel, isReach);
+                int totalLines = funcMeta[fn].LineCount;
+                bool splitLarge = totalLines > 300;
+
+                var branchStack = new Stack<string>();
+                string? currentBlock = null;
+                string? pendingSif = null;
+
+                LogicalLine? cur = label.NextLine;
+                while (cur != null && cur is not NullLine && cur is not FunctionLabelLine)
+                {
+                    if (cur is not InstructionLine instr || instr.Position == null)
+                    {
+                        cur = cur.NextLine;
                         continue;
                     }
 
-                    var fm = FuncDefRegex().Match(s);
-                    if (fm.Success)
+                    var code = instr.FunctionCode;
+
+                    if (code == FunctionCode.SIF)
                     {
-                        curFunc = fm.Groups[1].Value;
-                        funcDefs[curFunc] = (rel, new List<(int, string)> { (i + 1, raw) });
-                        callEdges.TryAdd(curFunc, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                        string rawSif = GetRawLine(instr.Position).Trim();
+                        pendingSif = string.IsNullOrEmpty(rawSif) ? "SIF" : rawSif;
+                        cur = cur.NextLine;
                         continue;
                     }
 
-                    funcDefs[curFunc].Lines.Add((i + 1, raw));
-                    var cm = CallTargetRegex().Match(s);
-                    if (cm.Success)
+                    if (UpdateAstBranchStack(code, GetRawLine(instr.Position).Trim(), branchStack, splitLarge, ref currentBlock))
                     {
-                        callEdges[curFunc].Add(cm.Groups[1].Value);
+                        pendingSif = null;
+                        cur = cur.NextLine;
+                        continue;
                     }
+
+                    if (DataSubLineCodes.Contains(code))
+                    {
+                        cur = cur.NextLine;
+                        continue;
+                    }
+
+                    var branchItems = pendingSif != null
+                        ? branchStack.Reverse().Append(pendingSif)
+                        : branchStack.Reverse();
+                    var branchPath = BuildCollapsedBranchPath(branchItems);
+                    pendingSif = null;
+
+                    if (PrintDataCodes.Contains(code))
+                    {
+                        if (instr.dataList != null)
+                        {
+                            foreach (var group in instr.dataList)
+                            {
+                                foreach (var dataLine in group)
+                                {
+                                    if (dataLine.Position == null) continue;
+                                    string rawData = GetRawLine(dataLine.Position);
+                                    var (payload, spanStart, spanEnd) = ExtractPayloadAfterKeyword(rawData, dataLine.FunctionCode.ToString());
+                                    AddErbItemIfTranslatable(
+                                        outItems,
+                                        payload,
+                                        ftier,
+                                        GetRelFile(dataLine.Position),
+                                        fn,
+                                        dataLine.Position.Value.LineNo,
+                                        spanStart,
+                                        spanEnd,
+                                        dataLine.FunctionCode.ToString().ToUpperInvariant(),
+                                        branchPath,
+                                        splitLarge ? currentBlock : null);
+                                }
+                            }
+                        }
+                    }
+                    else if (PrintButtonCodes.Contains(code))
+                    {
+                        string rawLine = GetRawLine(instr.Position);
+                        var (payload, spanStart, spanEnd) = ExtractPrintButtonPayload(instr, rawLine);
+                        AddErbItemIfTranslatable(
+                            outItems,
+                            payload,
+                            ftier,
+                            rel,
+                            fn,
+                            instr.Position.Value.LineNo,
+                            spanStart,
+                            spanEnd,
+                            code.ToString().ToUpperInvariant(),
+                            branchPath,
+                            splitLarge ? currentBlock : null);
+                    }
+                    else if (HtmlPrintCodes.Contains(code))
+                    {
+                        string rawLine = GetRawLine(instr.Position);
+                        var (payload, spanStart, spanEnd) = ExtractHtmlPrintPayload(instr, rawLine);
+                        AddErbItemIfTranslatable(
+                            outItems,
+                            payload,
+                            ftier,
+                            rel,
+                            fn,
+                            instr.Position.Value.LineNo,
+                            spanStart,
+                            spanEnd,
+                            code.ToString().ToUpperInvariant(),
+                            branchPath,
+                            splitLarge ? currentBlock : null);
+                    }
+                    else if (StandardPrintCodes.Contains(code))
+                    {
+                        string rawLine = GetRawLine(instr.Position);
+                        var (payload, spanStart, spanEnd) = ExtractPayloadAfterKeyword(rawLine, code.ToString());
+                        AddErbItemIfTranslatable(
+                            outItems,
+                            payload,
+                            ftier,
+                            rel,
+                            fn,
+                            instr.Position.Value.LineNo,
+                            spanStart,
+                            spanEnd,
+                            code.ToString().ToUpperInvariant(),
+                            branchPath,
+                            splitLarge ? currentBlock : null);
+                    }
+
+                    cur = cur.NextLine;
+                }
+            }
+        });
+
+        return inspected;
+    }
+
+    private static void CollectCallTargets(InstructionLine instr, HashSet<string> targets, string rawLine)
+    {
+        if (instr.Argument is SpCallArgment callArg)
+        {
+            if (callArg.CallFunc?.TopLabel != null)
+                targets.Add(callArg.CallFunc.TopLabel.LabelName);
+            else if (callArg.FuncnameTerm is SingleStrTerm sst)
+                targets.Add(sst.Str);
+        }
+        else if (instr.Argument is SpCallFArgment callFArg)
+        {
+            if (callFArg.FuncnameTerm is SingleStrTerm sst)
+                targets.Add(sst.Str);
+        }
+
+        if (instr.callList != null)
+        {
+            foreach (var sub in instr.callList)
+            {
+                if (sub.Argument is SpCallArgment subArg)
+                {
+                    if (subArg.CallFunc?.TopLabel != null)
+                        targets.Add(subArg.CallFunc.TopLabel.LabelName);
+                    else if (subArg.FuncnameTerm is SingleStrTerm sst)
+                        targets.Add(sst.Str);
                 }
             }
         }
 
+        if (!string.IsNullOrWhiteSpace(rawLine))
+        {
+            var cm = CallTargetRegex().Match(rawLine.Trim());
+            if (cm.Success)
+                targets.Add(cm.Groups[1].Value);
+        }
+    }
+
+    private static (string Payload, int SpanStart, int SpanEnd) ExtractPayloadAfterKeyword(string rawLine, string keyword)
+    {
+        if (string.IsNullOrEmpty(rawLine))
+            return (string.Empty, 0, 0);
+
+        int leading = 0;
+        while (leading < rawLine.Length && char.IsWhiteSpace(rawLine[leading]))
+            leading++;
+
+        int start = leading;
+        if (rawLine.AsSpan(leading).StartsWith(keyword, StringComparison.OrdinalIgnoreCase))
+            start = leading + keyword.Length;
+
+        while (start < rawLine.Length && char.IsWhiteSpace(rawLine[start]))
+            start++;
+
+        int end = rawLine.Length;
+        while (end > start && char.IsWhiteSpace(rawLine[end - 1]))
+            end--;
+
+        return (rawLine[start..end], start, end);
+    }
+
+    private static (string Payload, int SpanStart, int SpanEnd) ExtractPrintButtonPayload(InstructionLine instr, string rawLine)
+    {
+        if (instr.Argument is SpButtonArgument btnArg && btnArg.PrintStrTerm is SingleStrTerm sst)
+        {
+            string str = sst.Str;
+            int idx = !string.IsNullOrEmpty(str) ? rawLine.IndexOf(str, StringComparison.Ordinal) : -1;
+            return idx >= 0 ? (str, idx, idx + str.Length) : (str, 0, str.Length);
+        }
+
+        var (afterCmd, baseStart, _) = ExtractPayloadAfterKeyword(rawLine, instr.FunctionCode.ToString());
+        string firstArg = ExtractFirstTopLevelArg(afterCmd);
+        string unquoted = UnquoteEraString(firstArg);
+        int pos = !string.IsNullOrEmpty(unquoted) ? rawLine.IndexOf(unquoted, baseStart, StringComparison.Ordinal) : -1;
+        return pos >= 0 ? (unquoted, pos, pos + unquoted.Length) : (unquoted, baseStart, baseStart + unquoted.Length);
+    }
+
+    private static (string Payload, int SpanStart, int SpanEnd) ExtractHtmlPrintPayload(InstructionLine instr, string rawLine)
+    {
+        if (instr.Argument is SpHtmlPrint htmlArg)
+        {
+            if (htmlArg.IsConst && !string.IsNullOrEmpty(htmlArg.ConstStr))
+            {
+                int idx = rawLine.IndexOf(htmlArg.ConstStr, StringComparison.Ordinal);
+                return idx >= 0 ? (htmlArg.ConstStr, idx, idx + htmlArg.ConstStr.Length) : (htmlArg.ConstStr, 0, htmlArg.ConstStr.Length);
+            }
+            if (htmlArg.Str is SingleStrTerm sst)
+            {
+                int idx = rawLine.IndexOf(sst.Str, StringComparison.Ordinal);
+                return idx >= 0 ? (sst.Str, idx, idx + sst.Str.Length) : (sst.Str, 0, sst.Str.Length);
+            }
+        }
+
+        var (afterCmd, baseStart, _) = ExtractPayloadAfterKeyword(rawLine, instr.FunctionCode.ToString());
+        string firstArg = ExtractFirstTopLevelArg(afterCmd);
+        string unquoted = UnquoteEraString(firstArg);
+        int pos = !string.IsNullOrEmpty(unquoted) ? rawLine.IndexOf(unquoted, baseStart, StringComparison.Ordinal) : -1;
+        return pos >= 0 ? (unquoted, pos, pos + unquoted.Length) : (unquoted, baseStart, baseStart + unquoted.Length);
+    }
+
+    private static string ExtractFirstTopLevelArg(string exprList)
+    {
+        bool inQuotes = false;
+        int parenDepth = 0;
+        for (int i = 0; i < exprList.Length; i++)
+        {
+            char c = exprList[i];
+            if (c == '\\' && inQuotes && i + 1 < exprList.Length)
+            {
+                i++;
+                continue;
+            }
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+            }
+            else if (!inQuotes)
+            {
+                if (c == '(') parenDepth++;
+                else if (c == ')' && parenDepth > 0) parenDepth--;
+                else if (c == ',' && parenDepth == 0)
+                    return exprList[..i].Trim();
+            }
+        }
+        return exprList.Trim();
+    }
+
+    private static string UnquoteEraString(string s)
+    {
+        string trimmed = s.Trim();
+        if (trimmed.StartsWith("@\"", StringComparison.Ordinal) && trimmed.EndsWith('"') && trimmed.Length >= 3)
+            return trimmed[2..^1];
+        if (trimmed.StartsWith('"') && trimmed.EndsWith('"') && trimmed.Length >= 2)
+            return trimmed[1..^1];
+        return trimmed;
+    }
+
+    private static bool UpdateAstBranchStack(
+        FunctionCode code,
+        string rawTrimmed,
+        Stack<string> stack,
+        bool trackTopBlock,
+        ref string? currentBlock)
+    {
+        switch (code)
+        {
+            case FunctionCode.IF:
+                stack.Push(rawTrimmed);
+                if (trackTopBlock && stack.Count == 1) currentBlock = rawTrimmed;
+                return true;
+            case FunctionCode.ELSEIF:
+            case FunctionCode.ELSE:
+                if (stack.Count > 0) stack.Pop();
+                stack.Push(rawTrimmed);
+                if (trackTopBlock && stack.Count == 1) currentBlock = rawTrimmed;
+                return true;
+            case FunctionCode.ENDIF:
+                if (stack.Count > 0) stack.Pop();
+                if (trackTopBlock && stack.Count == 0) currentBlock = null;
+                return true;
+            case FunctionCode.SELECTCASE:
+                stack.Push(rawTrimmed);
+                return true;
+            case FunctionCode.CASE:
+            case FunctionCode.CASEELSE:
+                if (stack.Count > 0 && (stack.Peek().StartsWith("CASE ", StringComparison.OrdinalIgnoreCase) ||
+                                        stack.Peek().Equals("CASEELSE", StringComparison.OrdinalIgnoreCase)))
+                {
+                    stack.Pop();
+                }
+                stack.Push(rawTrimmed);
+                if (trackTopBlock) currentBlock = rawTrimmed;
+                return true;
+            case FunctionCode.ENDSELECT:
+                while (stack.Count > 0)
+                {
+                    string top = stack.Pop();
+                    if (top.StartsWith("SELECTCASE ", StringComparison.OrdinalIgnoreCase)) break;
+                }
+                if (trackTopBlock && stack.Count == 0) currentBlock = null;
+                return true;
+            default:
+                return false;
+        }
+    }
+
+    private static HashSet<string> ComputeReachableFunctions(
+        IEnumerable<string> allFuncs,
+        Dictionary<string, HashSet<string>> callEdges,
+        Func<string, bool>? extraRootPredicate = null)
+    {
+        var funcSet = new HashSet<string>(allFuncs, StringComparer.OrdinalIgnoreCase);
         var reachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<string>();
-        foreach (string fn in funcDefs.Keys)
+
+        foreach (string fn in funcSet)
         {
-            if (EntryFunctions.Contains(fn) || EntryPrefixes.Any(p => fn.StartsWith(p, StringComparison.OrdinalIgnoreCase)))
+            if (EntryFunctions.Contains(fn) ||
+                EntryPrefixes.Any(p => fn.StartsWith(p, StringComparison.OrdinalIgnoreCase)) ||
+                (extraRootPredicate?.Invoke(fn) ?? false))
             {
                 reachable.Add(fn);
                 queue.Enqueue(fn);
@@ -136,15 +610,96 @@ public sealed partial class AstExtractor
             if (!callEdges.TryGetValue(cur, out var targets)) continue;
             foreach (string nxt in targets)
             {
-                if (funcDefs.ContainsKey(nxt) && reachable.Add(nxt))
-                {
+                if (funcSet.Contains(nxt) && reachable.Add(nxt))
                     queue.Enqueue(nxt);
-                }
             }
         }
 
-        var outFuncs = new List<ExtractedFunction>(funcDefs.Count);
-        var outItems = new List<ExtractedItem>();
+        return reachable;
+    }
+
+    private static void AddErbItemIfTranslatable(
+        List<ExtractedItem> outItems,
+        string payload,
+        TranslationTier ftier,
+        string relFile,
+        string funcName,
+        int lineNo,
+        int spanStart,
+        int spanEnd,
+        string commandKind,
+        IReadOnlyList<string> branchPath,
+        string? blockLabel)
+    {
+        if (string.IsNullOrEmpty(payload) || !JapaneseCharRegex().IsMatch(payload))
+            return;
+
+        bool isNoise = IsNoiseOrAsciiArt(payload);
+        TextStage stage = isNoise ? TextStage.Ignored : TextStage.Pending;
+        TranslationTier itemTier = isNoise ? TranslationTier.L0_DeadOrNoise : ftier;
+
+        outItems.Add(new ExtractedItem(
+            TextHash: ComputeTextHash(payload),
+            Original: payload,
+            Tier: itemTier,
+            Stage: stage,
+            PlaceholderSig: ExtractPlaceholderSignature(payload),
+            RelFile: relFile,
+            FuncName: funcName,
+            LineNo: lineNo,
+            SpanStart: spanStart,
+            SpanEnd: spanEnd,
+            CommandKind: commandKind,
+            BranchPath: branchPath,
+            CsvField: null,
+            BlockLabel: blockLabel
+        ));
+    }
+
+    private void ExtractErbWithRegexFallback(
+        string gameDirectory,
+        string erbRoot,
+        List<ExtractedFunction> outFuncs,
+        List<ExtractedItem> outItems)
+    {
+        var funcDefs = new Dictionary<string, (string RelFile, List<(int LineNo, string Line)> Lines)>(StringComparer.OrdinalIgnoreCase);
+        var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (string file in Directory.EnumerateFiles(erbRoot, "*.erb", new EnumerationOptions { RecurseSubdirectories = true, MatchCasing = MatchCasing.CaseInsensitive }))
+        {
+            string rel = Path.GetRelativePath(gameDirectory, file).Replace('\\', '/');
+            string curFunc = $"__TOPLEVEL__:{rel}";
+            funcDefs[curFunc] = (rel, new List<(int, string)>());
+            callEdges.TryAdd(curFunc, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+
+            string[] lines = ReadGameLines(file);
+            for (int i = 0; i < lines.Length; i++)
+            {
+                string raw = lines[i];
+                string s = raw.Trim();
+                if (s.StartsWith(';'))
+                {
+                    funcDefs[curFunc].Lines.Add((i + 1, raw));
+                    continue;
+                }
+
+                var fm = FuncDefRegex().Match(s);
+                if (fm.Success)
+                {
+                    curFunc = fm.Groups[1].Value;
+                    funcDefs[curFunc] = (rel, new List<(int, string)> { (i + 1, raw) });
+                    callEdges.TryAdd(curFunc, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                    continue;
+                }
+
+                funcDefs[curFunc].Lines.Add((i + 1, raw));
+                var cm = CallTargetRegex().Match(s);
+                if (cm.Success)
+                    callEdges[curFunc].Add(cm.Groups[1].Value);
+            }
+        }
+
+        var reachable = ComputeReachableFunctions(funcDefs.Keys, callEdges);
 
         foreach (var (fn, (rel, flines)) in funcDefs)
         {
@@ -155,83 +710,199 @@ public sealed partial class AstExtractor
             bool splitLarge = flines.Count > 300;
             var branchStack = new Stack<string>();
             string? currentBlock = null;
+            string? pendingSif = null;
 
             foreach (var (lineNo, raw) in flines)
             {
                 string s = raw.Trim();
                 if (string.IsNullOrEmpty(s) || s.StartsWith(';')) continue;
 
-                if (UpdateBranchStack(s, branchStack, splitLarge, ref currentBlock))
+                if (s.StartsWith("SIF ", StringComparison.OrdinalIgnoreCase))
+                {
+                    pendingSif = s;
                     continue;
+                }
+
+                if (UpdateBranchStack(s, branchStack, splitLarge, ref currentBlock))
+                {
+                    pendingSif = null;
+                    continue;
+                }
 
                 var pm = PrintCmdRegex().Match(s);
-                if (!pm.Success) continue;
+                if (!pm.Success)
+                {
+                    pendingSif = null;
+                    continue;
+                }
 
                 string cmd = pm.Groups[1].Value.ToUpperInvariant();
                 string payload = pm.Groups[2].Value.Trim();
-                if (string.IsNullOrEmpty(payload) || !JapaneseCharRegex().IsMatch(payload)) continue;
+                if (cmd.StartsWith("PRINTBUTTON", StringComparison.Ordinal) || cmd == "HTML_PRINT")
+                    payload = UnquoteEraString(ExtractFirstTopLevelArg(payload));
 
-                bool isNoise = IsNoiseOrAsciiArt(payload);
-                TextStage stage = isNoise ? TextStage.Ignored : TextStage.Pending;
-                TranslationTier itemTier = isNoise ? TranslationTier.L0_DeadOrNoise : ftier;
-                string hash = ComputeTextHash(payload);
-                string sig = ExtractPlaceholderSignature(payload);
-                var branchPath = BuildCollapsedBranchPath(branchStack.Reverse());
+                var branchItems = pendingSif != null
+                    ? branchStack.Reverse().Append(pendingSif)
+                    : branchStack.Reverse();
+                var branchPath = BuildCollapsedBranchPath(branchItems);
+                pendingSif = null;
 
-                outItems.Add(new ExtractedItem(
-                    TextHash: hash,
-                    Original: payload,
-                    Tier: itemTier,
-                    Stage: stage,
-                    PlaceholderSig: sig,
-                    RelFile: rel,
-                    FuncName: fn,
-                    LineNo: lineNo,
-                    SpanStart: 0,
-                    SpanEnd: payload.Length,
-                    CommandKind: cmd,
-                    BranchPath: branchPath,
-                    CsvField: null,
-                    BlockLabel: splitLarge ? currentBlock : null
-                ));
+                AddErbItemIfTranslatable(
+                    outItems,
+                    payload,
+                    ftier,
+                    rel,
+                    fn,
+                    lineNo,
+                    0,
+                    payload.Length,
+                    cmd,
+                    branchPath,
+                    splitLarge ? currentBlock : null);
             }
         }
+    }
 
-        if (Directory.Exists(csvRoot))
+    private static void ExtractCsvEntries(string gameDirectory, string csvRoot, List<ExtractedItem> outItems)
+    {
+        foreach (string file in Directory.EnumerateFiles(csvRoot, "*.csv", new EnumerationOptions { RecurseSubdirectories = true, MatchCasing = MatchCasing.CaseInsensitive }))
         {
-            foreach (string file in Directory.EnumerateFiles(csvRoot, "*.csv", new EnumerationOptions { RecurseSubdirectories = true, MatchCasing = MatchCasing.CaseInsensitive }))
+            string fileStem = Path.GetFileNameWithoutExtension(file).ToUpperInvariant();
+            if (SkippedCsvFiles.Contains(fileStem))
+                continue;
+
+            string rel = Path.GetRelativePath(gameDirectory, file).Replace('\\', '/');
+            TranslationTier csvTier = ClassifyTier(rel, isReachable: true);
+            bool isChara = fileStem.StartsWith("CHARA", StringComparison.OrdinalIgnoreCase) ||
+                           rel.Contains("/Chara/", StringComparison.OrdinalIgnoreCase);
+            bool isGameBase = string.Equals(fileStem, "GAMEBASE", StringComparison.OrdinalIgnoreCase);
+            string charaNo = ExtractCharaNo(fileStem);
+
+            string[] lines = ReadGameLines(file);
+            for (int i = 0; i < lines.Length; i++)
             {
-                string rel = Path.GetRelativePath(gameDirectory, file).Replace('\\', '/');
-                TranslationTier csvTier = ClassifyTier(rel, isReachable: true);
-                string[] lines = ReadGameLines(file);
-                for (int i = 0; i < lines.Length; i++)
+                string raw = lines[i];
+                int semi = raw.IndexOf(';');
+                string withoutComment = semi >= 0 ? raw[..semi] : raw;
+                string trimmed = withoutComment.Trim();
+                if (string.IsNullOrEmpty(trimmed))
+                    continue;
+
+                string[] cols = trimmed.Split(',');
+                if (cols.Length < 2)
+                    continue;
+
+                string col0 = cols[0].Trim();
+                if (isChara)
                 {
-                    string s = lines[i].Trim();
-                    if (string.IsNullOrEmpty(s) || s.StartsWith(';') || !JapaneseCharRegex().IsMatch(s))
+                    if (col0 is "番号" or "NO")
+                    {
+                        charaNo = cols[1].Trim();
+                        continue;
+                    }
+
+                    (string fieldName, string value)? charaEntry = col0 switch
+                    {
+                        "名前" or "NAME" => ("NAME", cols[1].Trim()),
+                        "呼び名" or "CALLNAME" => ("CALLNAME", cols[1].Trim()),
+                        "あだ名" or "NICKNAME" => ("NICKNAME", cols[1].Trim()),
+                        "主人の呼び方" or "MASTERNAME" => ("MASTERNAME", cols[1].Trim()),
+                        "CSTR" when cols.Length >= 3 => ($"CSTR:{cols[1].Trim()}", cols[2].Trim()),
+                        _ => null
+                    };
+
+                    if (charaEntry == null || !JapaneseCharRegex().IsMatch(charaEntry.Value.value))
                         continue;
 
-                    string? csvField = InferCsvField(rel, s);
-                    string hash = ComputeTextHash(s);
-                    outItems.Add(new ExtractedItem(
-                        TextHash: hash,
-                        Original: s,
-                        Tier: csvTier,
-                        Stage: TextStage.Pending,
-                        PlaceholderSig: ExtractPlaceholderSignature(s),
-                        RelFile: rel,
-                        FuncName: "__CSV__",
-                        LineNo: i + 1,
-                        SpanStart: 0,
-                        SpanEnd: s.Length,
-                        CommandKind: "CSV",
-                        BranchPath: Array.Empty<string>(),
-                        CsvField: csvField
-                    ));
+                    string val = charaEntry.Value.value;
+                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
+                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
+                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"CHARA:{charaNo}:{charaEntry.Value.fieldName}");
+                }
+                else if (isGameBase)
+                {
+                    if (col0 is not ("タイトル" or "TITLE" or "作者" or "AUTHOR"))
+                        continue;
+
+                    string val = cols[1].Trim();
+                    if (!JapaneseCharRegex().IsMatch(val))
+                        continue;
+
+                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
+                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
+                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"GAMEBASE:{col0}");
+                }
+                else
+                {
+                    string val = cols[1].Trim();
+                    if (!JapaneseCharRegex().IsMatch(val))
+                        continue;
+
+                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
+                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
+                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"{fileStem}:{col0}");
                 }
             }
         }
+    }
 
-        return new ExtractionBundle(outFuncs, outItems);
+    private static void AddCsvItem(
+        List<ExtractedItem> outItems,
+        string value,
+        TranslationTier tier,
+        string rel,
+        int lineNo,
+        int spanStart,
+        int spanEnd,
+        string csvField)
+    {
+        bool isNoise = IsNoiseOrAsciiArt(value);
+        outItems.Add(new ExtractedItem(
+            TextHash: ComputeTextHash(value),
+            Original: value,
+            Tier: isNoise ? TranslationTier.L0_DeadOrNoise : tier,
+            Stage: isNoise ? TextStage.Ignored : TextStage.Pending,
+            PlaceholderSig: ExtractPlaceholderSignature(value),
+            RelFile: rel,
+            FuncName: "__CSV__",
+            LineNo: lineNo,
+            SpanStart: spanStart,
+            SpanEnd: spanEnd,
+            CommandKind: "CSV",
+            BranchPath: Array.Empty<string>(),
+            CsvField: csvField
+        ));
+    }
+
+    private static string ExtractCharaNo(string fileStem)
+    {
+        var sb = new StringBuilder();
+        foreach (char c in fileStem)
+        {
+            if (char.IsDigit(c)) sb.Append(c);
+            else if (sb.Length > 0) break;
+        }
+        return sb.Length > 0 ? sb.ToString() : fileStem;
+    }
+
+    private static string ResolveCaseInsensitivePath(string root, string relPath)
+    {
+        string current = root;
+        foreach (string part in relPath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string direct = Path.Combine(current, part);
+            if (File.Exists(direct) || Directory.Exists(direct))
+            {
+                current = direct;
+                continue;
+            }
+            string? match = Directory.EnumerateFileSystemEntries(current)
+                .FirstOrDefault(e => string.Equals(Path.GetFileName(e), part, StringComparison.OrdinalIgnoreCase));
+            if (match == null)
+                return Path.Combine(root, relPath);
+            current = match;
+        }
+        return current;
     }
 
     private static bool UpdateBranchStack(string s, Stack<string> stack, bool trackTopBlock, ref string? currentBlock)
@@ -281,14 +952,6 @@ public sealed partial class AstExtractor
         return false;
     }
 
-    private static string? InferCsvField(string relPath, string line)
-    {
-        string file = Path.GetFileNameWithoutExtension(relPath).ToUpperInvariant();
-        int comma = line.IndexOf(',');
-        string prefix = comma > 0 ? line[..comma].Trim() : file;
-        return $"{file}:{prefix}";
-    }
-
     private static string ResolveSubDir(string root, string target)
     {
         string direct = Path.Combine(root, target);
@@ -298,12 +961,28 @@ public sealed partial class AstExtractor
             ?? direct;
     }
 
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private static string[] ReadGameLines(string path)
     {
         byte[] bytes = File.ReadAllBytes(path);
+        string content;
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3).Split(["\r\n", "\n"], StringSplitOptions.None);
-        return Encoding.GetEncoding(932).GetString(bytes).Split(["\r\n", "\n"], StringSplitOptions.None);
+        {
+            content = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        }
+        else
+        {
+            try
+            {
+                content = StrictUtf8.GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                content = Encoding.GetEncoding(932).GetString(bytes);
+            }
+        }
+        return content.Split(["\r\n", "\n"], StringSplitOptions.None);
     }
 
     public static IReadOnlyList<string> BuildCollapsedBranchPath(IEnumerable<string> activeBranchStack) =>
