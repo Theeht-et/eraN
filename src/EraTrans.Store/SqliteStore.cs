@@ -1,3 +1,4 @@
+using System.Text.Encodings.Web;
 using System.Text.Json;
 using EraTrans.Core.Models;
 using EraTrans.Emuera;
@@ -54,6 +55,7 @@ public sealed class SqliteStore : IDisposable
                 command_kind TEXT NOT NULL,
                 branch_path  TEXT NOT NULL DEFAULT '[]',
                 csv_field    TEXT,
+                block_label  TEXT,
                 FOREIGN KEY(text_hash) REFERENCES texts(text_hash)
             );
 
@@ -129,8 +131,8 @@ public sealed class SqliteStore : IDisposable
 
             occCmd.Transaction = tx;
             occCmd.CommandText = """
-                INSERT INTO occurrences(text_hash, rel_file, func_name, line_no, span_start, span_end, command_kind, branch_path, csv_field)
-                VALUES ($h, $rf, $fn, $ln, $ss, $se, $ck, $bp, $cf);
+                INSERT INTO occurrences(text_hash, rel_file, func_name, line_no, span_start, span_end, command_kind, branch_path, csv_field, block_label)
+                VALUES ($h, $rf, $fn, $ln, $ss, $se, $ck, $bp, $cf, $bl);
                 """;
             var oH = occCmd.Parameters.Add("$h", SqliteType.Text);
             var oRf = occCmd.Parameters.Add("$rf", SqliteType.Text);
@@ -141,6 +143,7 @@ public sealed class SqliteStore : IDisposable
             var oCk = occCmd.Parameters.Add("$ck", SqliteType.Text);
             var oBp = occCmd.Parameters.Add("$bp", SqliteType.Text);
             var oCf = occCmd.Parameters.Add("$cf", SqliteType.Text);
+            var oBl = occCmd.Parameters.Add("$bl", SqliteType.Text);
 
             foreach (var item in bundle.Items)
             {
@@ -161,6 +164,7 @@ public sealed class SqliteStore : IDisposable
                 oCk.Value = item.CommandKind;
                 oBp.Value = JsonSerializer.Serialize(item.BranchPath);
                 oCf.Value = (object?)item.CsvField ?? DBNull.Value;
+                oBl.Value = (object?)item.BlockLabel ?? DBNull.Value;
                 occCmd.ExecuteNonQuery();
             }
         }
@@ -172,7 +176,7 @@ public sealed class SqliteStore : IDisposable
     {
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = """
-            SELECT t.text_hash, t.original, o.rel_file, o.func_name, o.branch_path, o.csv_field, o.command_kind
+            SELECT t.text_hash, t.original, o.rel_file, o.func_name, o.branch_path, o.csv_field, o.command_kind, o.block_label
             FROM texts t
             JOIN occurrences o ON o.text_hash = t.text_hash
             WHERE t.stage = 0 AND t.tier = $tier
@@ -187,6 +191,7 @@ public sealed class SqliteStore : IDisposable
         int totalChars = 0;
         string? firstFunc = null;
         string? firstFile = null;
+        string? firstBlock = null;
 
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
@@ -196,6 +201,7 @@ public sealed class SqliteStore : IDisposable
 
             firstFunc ??= reader.GetString(3);
             firstFile ??= reader.GetString(2);
+            firstBlock ??= reader.IsDBNull(7) ? null : reader.GetString(7);
 
             var branch = JsonSerializer.Deserialize<string[]>(reader.GetString(4)) ?? [];
             string? csvField = reader.IsDBNull(5) ? null : reader.GetString(5);
@@ -217,7 +223,7 @@ public sealed class SqliteStore : IDisposable
             FuncName: firstFunc!,
             RelFile: firstFile!,
             Tier: tier,
-            BlockLabel: null,
+            BlockLabel: firstBlock,
             EstimatedTokens: (int)(totalChars * 1.1),
             Items: items,
             GlossaryHints: Array.Empty<GlossaryHint>()
@@ -287,6 +293,44 @@ public sealed class SqliteStore : IDisposable
 
         tx.Commit();
         return new CommitReport(accepted, rejections.Count, propagated, rejections);
+    }
+
+    public int ExportOverlayPack(string outPath)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT text_hash, original, translation
+            FROM texts
+            WHERE stage >= 1 AND translation != ''
+            ORDER BY tier, text_hash;
+            """;
+
+        var globalStrings = new Dictionary<string, object>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            globalStrings[reader.GetString(0)] = new
+            {
+                o = reader.GetString(1),
+                t = reader.GetString(2)
+            };
+        }
+
+        Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(outPath))!);
+        var payload = new
+        {
+            schemaVersion = 2,
+            format = "eratrans-runtime-overlay",
+            entryCount = globalStrings.Count,
+            globalStrings
+        };
+        string json = JsonSerializer.Serialize(payload, new JsonSerializerOptions
+        {
+            WriteIndented = true,
+            Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+        });
+        File.WriteAllText(outPath, json);
+        return globalStrings.Count;
     }
 
     public void Dispose() => _conn.Dispose();

@@ -87,7 +87,9 @@ public static class Program
 
     private static int RunExport(string dbPath, string outPath)
     {
-        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, outPath }, JsonOpts));
+        using var store = new SqliteStore(dbPath);
+        int exported = store.ExportOverlayPack(outPath);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, outPath, exported }, JsonOpts));
         return 0;
     }
 

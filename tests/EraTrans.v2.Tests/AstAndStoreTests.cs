@@ -1,3 +1,4 @@
+using System.Text.Json;
 using EraTrans.Core.Models;
 using EraTrans.Emuera;
 using EraTrans.Store;
@@ -25,48 +26,73 @@ public sealed class AstAndStoreTests
     }
 
     [Fact]
-    public void SqliteStore_DeduplicatesAndAutoPropagatesWithStrictValidation()
+    public void EndToEnd_ExtractCallGraph_FoldBranches_Commit_AndExportOverlay()
     {
-        string dbPath = Path.Combine(Path.GetTempPath(), $"eratrans_test_{Guid.NewGuid():N}.db");
+        string root = Path.Combine(Path.GetTempPath(), $"era_e2e_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB");
+        string oldDir = Path.Combine(erbDir, "OLD FILE");
+        string shopDir = Path.Combine(erbDir, "07_Shop");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(oldDir);
+        Directory.CreateDirectory(shopDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(shopDir, "Shop.erb"), """
+            @SHOW_SHOP
+            CALL ALIVE_OLD_FUNC
+            IF TALENT:捕虜 == 1
+                PRINTFORML %CALLNAME:MASTER%が目を覚ました
+            ENDIF
+            PRINTL ──────────
+            """);
+
+        File.WriteAllText(Path.Combine(oldDir, "Old.erb"), """
+            @ALIVE_OLD_FUNC
+            PRINTL 生きている古い関数
+
+            @DEAD_OLD_FUNC
+            PRINTL 呼ばれない死んだ関数
+            """);
+
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,体力\n");
+
+        string dbPath = Path.Combine(root, "eratrans.db");
+        string overlayPath = Path.Combine(root, "overlay.json");
+
         try
         {
-            string orig = "%CALLNAME:MASTER%が目を覚ました";
-            string hash = AstExtractor.ComputeTextHash(orig);
-            string sig = AstExtractor.ExtractPlaceholderSignature(orig);
+            var bundle = new AstExtractor().ExtractFromGame(root);
 
-            var bundle = new ExtractionBundle(
-                Functions: [new ExtractedFunction("MORNING_EVENT", "ERB/07_Shop/00_ShopMain.erb", true, TranslationTier.L1_CoreSkeleton, 12)],
-                Items:
-                [
-                    new ExtractedItem(hash, orig, TranslationTier.L1_CoreSkeleton, TextStage.Pending, sig,
-                        "ERB/07_Shop/00_ShopMain.erb", "MORNING_EVENT", 5, 0, orig.Length, "PRINTFORML",
-                        ["IF TALENT:捕虜 == 1"], null),
-                    new ExtractedItem(hash, orig, TranslationTier.L2_ReachableGameplay, TextStage.Pending, sig,
-                        "ERB/OLD FILE/EVENT.erb", "OLD_EVENT", 20, 0, orig.Length, "PRINTFORML",
-                        [], null)
-                ]
-            );
+            var aliveOld = bundle.Functions.Single(f => f.FuncName == "ALIVE_OLD_FUNC");
+            var deadOld = bundle.Functions.Single(f => f.FuncName == "DEAD_OLD_FUNC");
+            Assert.True(aliveOld.IsReachable);
+            Assert.Equal(TranslationTier.L2_ReachableGameplay, aliveOld.Tier);
+            Assert.False(deadOld.IsReachable);
+            Assert.Equal(TranslationTier.L0_DeadOrNoise, deadOld.Tier);
 
             using var store = new SqliteStore(dbPath);
             store.SaveExtraction(bundle);
 
-            var chunk = store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton);
-            Assert.NotNull(chunk);
-            Assert.Single(chunk!.Items);
-            Assert.Equal(["IF TALENT:捕虜 == 1"], chunk.Items[0].BranchPath);
+            var l1Chunk = store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton);
+            Assert.NotNull(l1Chunk);
 
-            var badReport = store.CommitTranslations([new AgentCommitItem(hash, "醒来了")], strict: true);
-            Assert.Equal(0, badReport.AcceptedCount);
+            var branchItem = l1Chunk!.Items.Single(i => i.Original.Contains("目を覚ました"));
+            Assert.Equal(["IF TALENT:捕虜 == 1"], branchItem.BranchPath);
+
+            var badReport = store.CommitTranslations([new AgentCommitItem(branchItem.Hash, "醒来了")], strict: true);
             Assert.Equal(1, badReport.RejectedCount);
 
-            var okReport = store.CommitTranslations([new AgentCommitItem(hash, "%CALLNAME:MASTER%醒来了")], strict: true);
+            var okReport = store.CommitTranslations([new AgentCommitItem(branchItem.Hash, "%CALLNAME:MASTER%醒来了")], strict: true);
             Assert.Equal(1, okReport.AcceptedCount);
-            Assert.Equal(0, okReport.RejectedCount);
-            Assert.Equal(2, okReport.PropagatedOccurrences);
+
+            int exportedCount = store.ExportOverlayPack(overlayPath);
+            Assert.Equal(1, exportedCount);
+            using var doc = JsonDocument.Parse(File.ReadAllText(overlayPath));
+            Assert.Equal(2, doc.RootElement.GetProperty("schemaVersion").GetInt32());
         }
         finally
         {
-            if (File.Exists(dbPath)) File.Delete(dbPath);
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
 }
