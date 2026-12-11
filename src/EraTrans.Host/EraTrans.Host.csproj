@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <RootNamespace>EraTrans.Host</RootNamespace>
+    <AssemblyName>eratrans</AssemblyName>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\EraTrans.Core\EraTrans.Core.csproj" />
+    <ProjectReference Include="..\EraTrans.Emuera\EraTrans.Emuera.csproj" />
+    <ProjectReference Include="..\EraTrans.Store\EraTrans.Store.csproj" />
+  </ItemGroup>
+</Project>

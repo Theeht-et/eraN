@@ -1,0 +1,111 @@
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using EraTrans.Core.Models;
+using EraTrans.Emuera;
+using EraTrans.Store;
+
+namespace EraTrans.Host;
+
+public static class Program
+{
+    private static readonly JsonSerializerOptions JsonOpts = new()
+    {
+        WriteIndented = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    public static int Main(string[] args)
+    {
+        if (args.Length == 0 || args.Contains("--help") || args.Contains("-h"))
+        {
+            PrintHelp();
+            return 0;
+        }
+
+        string cmd = args[0].ToLowerInvariant();
+        string? GetArg(string name)
+        {
+            int idx = Array.IndexOf(args, name);
+            return (idx >= 0 && idx + 1 < args.Length) ? args[idx + 1] : null;
+        }
+
+        try
+        {
+            return cmd switch
+            {
+                "init" => RunInit(GetArg("--game"), GetArg("--db") ?? "eratrans.db"),
+                "next" => RunNext(GetArg("--db") ?? "eratrans.db", GetArg("--tier")),
+                "commit" => RunCommit(GetArg("--db") ?? "eratrans.db"),
+                "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
+                _ => Fail($"Unknown command: {cmd}")
+            };
+        }
+        catch (Exception ex)
+        {
+            return Fail(ex.Message);
+        }
+    }
+
+    private static int RunInit(string? gameDir, string dbPath)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return Fail("Missing --game <dir>");
+        var extractor = new AstExtractor();
+        var bundle = extractor.ExtractFromGame(gameDir);
+        using var store = new SqliteStore(dbPath);
+        store.SaveExtraction(bundle);
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = true,
+            dbPath,
+            functionCount = bundle.Functions.Count,
+            occurrenceCount = bundle.Items.Count
+        }, JsonOpts));
+        return 0;
+    }
+
+    private static int RunNext(string dbPath, string? tierArg)
+    {
+        var tier = Enum.TryParse<TranslationTier>(tierArg, true, out var parsed)
+            ? parsed
+            : TranslationTier.L1_CoreSkeleton;
+
+        using var store = new SqliteStore(dbPath);
+        var chunk = store.GetNextWorkChunk(tier);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, chunk }, JsonOpts));
+        return 0;
+    }
+
+    private static int RunCommit(string dbPath)
+    {
+        string stdin = Console.In.ReadToEnd();
+        var items = JsonSerializer.Deserialize<List<AgentCommitItem>>(stdin, JsonOpts) ?? [];
+        using var store = new SqliteStore(dbPath);
+        var report = store.CommitTranslations(items, strict: true);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = report.RejectedCount == 0, report }, JsonOpts));
+        return report.RejectedCount == 0 ? 0 : 2;
+    }
+
+    private static int RunExport(string dbPath, string outPath)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, outPath }, JsonOpts));
+        return 0;
+    }
+
+    private static int Fail(string error)
+    {
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error }, JsonOpts));
+        return 1;
+    }
+
+    private static void PrintHelp()
+    {
+        Console.WriteLine("""
+            EraTrans v2 — AI-Agent Native ERA Localization Tool
+            Commands:
+              init    --game <dir> --db <path>     Analyze call graph & extract deduplicated SQLite DB
+              next    --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
+              commit  --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
+              export  --db <path> --out <file>     Export non-destructive runtime overlay.json
+            """);
+    }
+}

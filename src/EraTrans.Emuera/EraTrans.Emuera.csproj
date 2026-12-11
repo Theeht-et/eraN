@@ -1,0 +1,8 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <RootNamespace>EraTrans.Emuera</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\EraTrans.Core\EraTrans.Core.csproj" />
+  </ItemGroup>
+</Project>
