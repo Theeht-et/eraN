@@ -1,0 +1,305 @@
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using EraTrans.Core.Models;
+using EraTrans.Emuera;
+using EraTrans.Store;
+
+namespace EraTrans.Host;
+
+public sealed class McpServer
+{
+    private static readonly JsonSerializerOptions CompactJson = new()
+    {
+        WriteIndented = false,
+        PropertyNameCaseInsensitive = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private static readonly JsonSerializerOptions PrettyJson = new()
+    {
+        WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
+        Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
+    };
+
+    private readonly string _defaultDbPath;
+
+    public McpServer(string defaultDbPath = "eratrans.db")
+    {
+        _defaultDbPath = defaultDbPath;
+    }
+
+    public void Run(TextReader input, TextWriter output)
+    {
+        string? line;
+        while ((line = input.ReadLine()) != null)
+        {
+            if (string.IsNullOrWhiteSpace(line))
+                continue;
+
+            string? response = ProcessLine(line);
+            if (response != null)
+            {
+                output.WriteLine(response);
+                output.Flush();
+            }
+        }
+    }
+
+    public string? ProcessLine(string rawJson)
+    {
+        JsonNode? idNode = null;
+        try
+        {
+            var req = JsonNode.Parse(rawJson)?.AsObject();
+            if (req == null)
+                return MakeError(null, -32600, "Invalid Request");
+
+            idNode = req["id"]?.DeepClone();
+            string? method = req["method"]?.GetValue<string>();
+            if (string.IsNullOrEmpty(method))
+                return idNode == null ? null : MakeError(idNode, -32600, "Missing method");
+
+            // Notifications (no id) must not receive a JSON-RPC response
+            if (idNode == null || method.StartsWith("notifications/", StringComparison.Ordinal))
+                return null;
+
+            var @params = req["params"] as JsonObject;
+            object result = method switch
+            {
+                "initialize" => new
+                {
+                    protocolVersion = "2024-11-05",
+                    capabilities = new { tools = new { } },
+                    serverInfo = new { name = "eratrans-mcp", version = "2.0.0" }
+                },
+                "ping" => new { },
+                "tools/list" => new { tools = GetToolDefinitions() },
+                "tools/call" => HandleToolCall(@params),
+                _ => throw new McpMethodNotFoundException($"Method not found: {method}")
+            };
+
+            return JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = idNode,
+                result
+            }, CompactJson);
+        }
+        catch (McpMethodNotFoundException ex)
+        {
+            return idNode == null ? null : MakeError(idNode, -32601, ex.Message);
+        }
+        catch (Exception ex)
+        {
+            return idNode == null ? null : MakeError(idNode, -32603, ex.Message);
+        }
+    }
+
+    private object HandleToolCall(JsonObject? @params)
+    {
+        string? toolName = @params?["name"]?.GetValue<string>();
+        var args = @params?["arguments"] as JsonObject ?? new JsonObject();
+
+        try
+        {
+            object payload = toolName switch
+            {
+                "eratrans_init" => CallInit(args),
+                "eratrans_stats" => CallStats(args),
+                "eratrans_next" => CallNext(args),
+                "eratrans_commit" => CallCommit(args),
+                "eratrans_export" => CallExport(args),
+                _ => throw new ArgumentException($"Unknown tool: {toolName}")
+            };
+
+            return new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = JsonSerializer.Serialize(payload, PrettyJson) }
+                },
+                isError = false
+            };
+        }
+        catch (Exception ex)
+        {
+            return new
+            {
+                content = new[]
+                {
+                    new { type = "text", text = JsonSerializer.Serialize(new { ok = false, error = ex.Message }, PrettyJson) }
+                },
+                isError = true
+            };
+        }
+    }
+
+    private object CallInit(JsonObject args)
+    {
+        string gameDir = args["gameDir"]?.GetValue<string>()
+            ?? throw new ArgumentException("Missing required argument: gameDir");
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+
+        var bundle = new AstExtractor().ExtractFromGame(gameDir);
+        using var store = new SqliteStore(dbPath);
+        store.SaveExtraction(bundle);
+        var stats = store.GetStats();
+
+        return new
+        {
+            ok = true,
+            dbPath,
+            functionCount = bundle.Functions.Count,
+            occurrenceCount = bundle.Items.Count,
+            stats
+        };
+    }
+
+    private object CallStats(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        using var store = new SqliteStore(dbPath);
+        return new { ok = true, dbPath, stats = store.GetStats() };
+    }
+
+    private object CallNext(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        string? tierStr = args["tier"]?.GetValue<string>();
+        var tier = Enum.TryParse<TranslationTier>(tierStr, true, out var parsed)
+            ? parsed
+            : TranslationTier.L1_CoreSkeleton;
+        int maxChars = args["maxChars"]?.GetValue<int>() ?? 6000;
+        int maxEntries = args["maxEntries"]?.GetValue<int>() ?? 80;
+
+        using var store = new SqliteStore(dbPath);
+        var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries);
+        return new { ok = true, chunk };
+    }
+
+    private object CallCommit(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        bool strict = args["strict"]?.GetValue<bool>() ?? true;
+        var itemsNode = args["items"]
+            ?? throw new ArgumentException("Missing required argument: items");
+        var items = JsonSerializer.Deserialize<List<AgentCommitItem>>(itemsNode.ToJsonString(), PrettyJson) ?? [];
+
+        using var store = new SqliteStore(dbPath);
+        var report = store.CommitTranslations(items, strict);
+        return new { ok = report.RejectedCount == 0, report };
+    }
+
+    private object CallExport(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        string outPath = args["outPath"]?.GetValue<string>() ?? "overlay.json";
+
+        using var store = new SqliteStore(dbPath);
+        int exported = store.ExportOverlayPack(outPath);
+        return new { ok = true, dbPath, outPath, exported };
+    }
+
+    private static string MakeError(JsonNode? id, int code, string message) =>
+        JsonSerializer.Serialize(new
+        {
+            jsonrpc = "2.0",
+            id,
+            error = new { code, message }
+        }, CompactJson);
+
+    private static object[] GetToolDefinitions() =>
+    [
+        new
+        {
+            name = "eratrans_init",
+            description = "Analyze an ERA game's ERB/CSV files via Emuera.Core AST + call graph and initialize/refresh the deduplicated SQLite localization database.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    gameDir = new { type = "string", description = "Path to the ERA game root directory (containing ERB/ and CSV/)." },
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." }
+                },
+                required = new[] { "gameDir" }
+            }
+        },
+        new
+        {
+            name = "eratrans_stats",
+            description = "Get translation progress statistics broken down by L0-L3 tier and stage.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." }
+                }
+            }
+        },
+        new
+        {
+            name = "eratrans_next",
+            description = "Fetch the next pending translation chunk for a tier with folded branch_path context and CSV semantics.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    tier = new { type = "string", description = "TranslationTier (L1_CoreSkeleton, L2_ReachableGameplay, L3_BulkContentAndKojo)." },
+                    maxChars = new { type = "integer", description = "Maximum Japanese characters per chunk (default 6000)." },
+                    maxEntries = new { type = "integer", description = "Maximum unique entries per chunk (default 80)." }
+                }
+            }
+        },
+        new
+        {
+            name = "eratrans_commit",
+            description = "Commit translated [{hash, translation}] items into SQLite with strict placeholder validation and automatic global propagation.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    strict = new { type = "boolean", description = "Validate placeholder signatures (%...%, {...}, \\@...@\\) before accepting (default true)." },
+                    items = new
+                    {
+                        type = "array",
+                        items = new
+                        {
+                            type = "object",
+                            properties = new
+                            {
+                                hash = new { type = "string" },
+                                translation = new { type = "string" }
+                            },
+                            required = new[] { "hash", "translation" }
+                        }
+                    }
+                },
+                required = new[] { "items" }
+            }
+        },
+        new
+        {
+            name = "eratrans_export",
+            description = "Export translated entries from SQLite to a non-destructive runtime overlay.json pack.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    outPath = new { type = "string", description = "Output path for overlay.json." }
+                }
+            }
+        }
+    ];
+
+    private sealed class McpMethodNotFoundException(string message) : Exception(message);
+}

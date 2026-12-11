@@ -103,3 +103,26 @@ public sealed record CommitRejection(
     string Hash,
     string Reason
 );
+
+public sealed record TierStats(
+    TranslationTier Tier,
+    int TotalUnique,
+    int Pending,
+    int Translated,
+    int Verified,
+    int Ignored,
+    int PendingChars,
+    int DoneChars
+);
+
+public sealed record ProjectStatsReport(
+    int TotalFunctions,
+    int ReachableFunctions,
+    int TotalOccurrences,
+    int TotalUniqueTexts,
+    int PendingUnique,
+    int DoneUnique,
+    int IgnoredUnique,
+    double CompletionPercent,
+    IReadOnlyList<TierStats> Tiers
+);

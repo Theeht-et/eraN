@@ -1,7 +1,9 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using EraTrans.Core.Models;
 using EraTrans.Emuera;
+using EraTrans.Host;
 using EraTrans.Store;
 using Xunit;
 
@@ -229,5 +231,114 @@ public sealed class AstAndStoreTests
         Assert.Equal(TranslationTier.L2_ReachableGameplay, AstExtractor.ClassifyTier("ERB/DEBUG/CONFIG/CONFIG_DATA_EDIT.ERB", true));
         Assert.Equal(TranslationTier.L3_BulkContentAndKojo, AstExtractor.ClassifyTier("ERB/KOJO/K1.ERB", true));
         Assert.Equal(TranslationTier.L0_DeadOrNoise, AstExtractor.ClassifyTier("ERB/old_backup/TEST.ERB", false));
+    }
+
+    [Fact]
+    public void McpServer_FullJsonRpcWorkflow_InitStatsNextCommitExport()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_mcp_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(erbDir, "NEWGAME.ERB"), """
+            @EVENTFIRST
+            PRINTFORML %CALLNAME:MASTER%の冒険が始まる
+            """);
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,体力\n");
+
+        string dbPath = Path.Combine(root, "eratrans.db");
+        string outPath = Path.Combine(root, "overlay.json");
+
+        try
+        {
+            var server = new McpServer(dbPath);
+
+            // 1. initialize
+            var initResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}""")!)!;
+            Assert.Equal("2024-11-05", initResp["result"]!["protocolVersion"]!.GetValue<string>());
+
+            // 2. notification returns null
+            Assert.Null(server.ProcessLine("""{"jsonrpc":"2.0","method":"notifications/initialized"}"""));
+
+            // 3. tools/list
+            var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
+            Assert.Equal(5, listResp["result"]!["tools"]!.AsArray().Count);
+
+            // 4. eratrans_init
+            string callInit = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 3,
+                method = "tools/call",
+                @params = new { name = "eratrans_init", arguments = new { gameDir = root, dbPath } }
+            });
+            var rInit = JsonNode.Parse(server.ProcessLine(callInit)!)!;
+            Assert.False(rInit["result"]!["isError"]!.GetValue<bool>());
+
+            // 5. eratrans_stats
+            string callStats = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 4,
+                method = "tools/call",
+                @params = new { name = "eratrans_stats", arguments = new { dbPath } }
+            });
+            var rStats = JsonNode.Parse(server.ProcessLine(callStats)!)!;
+            var statsPayload = JsonNode.Parse(rStats["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            Assert.Equal(2, statsPayload["stats"]!["PendingUnique"]!.GetValue<int>());
+
+            // 6. eratrans_next
+            string callNext = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 5,
+                method = "tools/call",
+                @params = new { name = "eratrans_next", arguments = new { dbPath, tier = "L1_CoreSkeleton" } }
+            });
+            var rNext = JsonNode.Parse(server.ProcessLine(callNext)!)!;
+            var nextPayload = JsonNode.Parse(rNext["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            var items = nextPayload["chunk"]!["Items"]!.AsArray();
+            string erbHash = items.First(i => i!["Original"]!.GetValue<string>().Contains("冒険"))!["Hash"]!.GetValue<string>();
+
+            // 7. eratrans_commit
+            string callCommit = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 6,
+                method = "tools/call",
+                @params = new
+                {
+                    name = "eratrans_commit",
+                    arguments = new
+                    {
+                        dbPath,
+                        items = new[] { new { hash = erbHash, translation = "%CALLNAME:MASTER%的冒险开始了" } }
+                    }
+                }
+            });
+            var rCommit = JsonNode.Parse(server.ProcessLine(callCommit)!)!;
+            var commitPayload = JsonNode.Parse(rCommit["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            Assert.True(commitPayload["ok"]!.GetValue<bool>());
+            Assert.Equal(1, commitPayload["report"]!["AcceptedCount"]!.GetValue<int>());
+
+            // 8. eratrans_export
+            string callExport = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 7,
+                method = "tools/call",
+                @params = new { name = "eratrans_export", arguments = new { dbPath, outPath } }
+            });
+            var rExport = JsonNode.Parse(server.ProcessLine(callExport)!)!;
+            var exportPayload = JsonNode.Parse(rExport["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            Assert.Equal(1, exportPayload["exported"]!.GetValue<int>());
+            Assert.True(File.Exists(outPath));
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
     }
 }

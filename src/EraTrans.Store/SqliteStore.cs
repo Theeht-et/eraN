@@ -333,5 +333,89 @@ public sealed class SqliteStore : IDisposable
         return globalStrings.Count;
     }
 
+    public ProjectStatsReport GetStats()
+    {
+        int totalFuncs = 0;
+        int reachFuncs = 0;
+        using (var fcmd = _conn.CreateCommand())
+        {
+            fcmd.CommandText = "SELECT COUNT(*), COALESCE(SUM(CASE WHEN reachable = 1 THEN 1 ELSE 0 END), 0) FROM functions;";
+            using var fr = fcmd.ExecuteReader();
+            if (fr.Read())
+            {
+                totalFuncs = fr.GetInt32(0);
+                reachFuncs = fr.GetInt32(1);
+            }
+        }
+
+        int totalOccurrences = 0;
+        using (var ocmd = _conn.CreateCommand())
+        {
+            ocmd.CommandText = "SELECT COUNT(*) FROM occurrences;";
+            totalOccurrences = Convert.ToInt32(ocmd.ExecuteScalar());
+        }
+
+        var tierMap = new Dictionary<TranslationTier, (int total, int pending, int translated, int verified, int ignored, int pChars, int dChars)>();
+        foreach (TranslationTier t in Enum.GetValues<TranslationTier>())
+            tierMap[t] = (0, 0, 0, 0, 0, 0, 0);
+
+        using (var tcmd = _conn.CreateCommand())
+        {
+            tcmd.CommandText = """
+                SELECT tier,
+                       COUNT(*),
+                       COALESCE(SUM(CASE WHEN stage = 0 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN stage = 1 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN stage = 2 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN stage = -1 THEN 1 ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN stage = 0 THEN char_len ELSE 0 END), 0),
+                       COALESCE(SUM(CASE WHEN stage >= 1 THEN char_len ELSE 0 END), 0)
+                FROM texts
+                GROUP BY tier;
+                """;
+            using var tr = tcmd.ExecuteReader();
+            while (tr.Read())
+            {
+                var tier = (TranslationTier)tr.GetInt32(0);
+                tierMap[tier] = (
+                    tr.GetInt32(1),
+                    tr.GetInt32(2),
+                    tr.GetInt32(3),
+                    tr.GetInt32(4),
+                    tr.GetInt32(5),
+                    tr.GetInt32(6),
+                    tr.GetInt32(7));
+            }
+        }
+
+        var tiers = Enum.GetValues<TranslationTier>()
+            .OrderBy(t => (int)t)
+            .Select(t =>
+            {
+                var v = tierMap[t];
+                return new TierStats(t, v.total, v.pending, v.translated, v.verified, v.ignored, v.pChars, v.dChars);
+            })
+            .ToArray();
+
+        int totalUnique = tiers.Sum(t => t.TotalUnique);
+        int pendingUnique = tiers.Sum(t => t.Pending);
+        int doneUnique = tiers.Sum(t => t.Translated + t.Verified);
+        int ignoredUnique = tiers.Sum(t => t.Ignored);
+        int translatable = pendingUnique + doneUnique;
+        double pct = translatable > 0 ? Math.Round(doneUnique * 100.0 / translatable, 2) : 100.0;
+
+        return new ProjectStatsReport(
+            TotalFunctions: totalFuncs,
+            ReachableFunctions: reachFuncs,
+            TotalOccurrences: totalOccurrences,
+            TotalUniqueTexts: totalUnique,
+            PendingUnique: pendingUnique,
+            DoneUnique: doneUnique,
+            IgnoredUnique: ignoredUnique,
+            CompletionPercent: pct,
+            Tiers: tiers
+        );
+    }
+
     public void Dispose() => _conn.Dispose();
 }

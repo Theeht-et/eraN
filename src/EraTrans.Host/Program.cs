@@ -34,9 +34,15 @@ public static class Program
             return cmd switch
             {
                 "init" => RunInit(GetArg("--game"), GetArg("--db") ?? "eratrans.db"),
-                "next" => RunNext(GetArg("--db") ?? "eratrans.db", GetArg("--tier")),
+                "stats" => RunStats(GetArg("--db") ?? "eratrans.db"),
+                "next" => RunNext(
+                    GetArg("--db") ?? "eratrans.db",
+                    GetArg("--tier"),
+                    int.TryParse(GetArg("--max-chars"), out int mc) ? mc : 6000,
+                    int.TryParse(GetArg("--max-entries"), out int me) ? me : 80),
                 "commit" => RunCommit(GetArg("--db") ?? "eratrans.db"),
                 "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
+                "mcp" => RunMcp(GetArg("--db") ?? "eratrans.db"),
                 _ => Fail($"Unknown command: {cmd}")
             };
         }
@@ -63,14 +69,22 @@ public static class Program
         return 0;
     }
 
-    private static int RunNext(string dbPath, string? tierArg)
+    private static int RunStats(string dbPath)
+    {
+        using var store = new SqliteStore(dbPath);
+        var stats = store.GetStats();
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, stats }, JsonOpts));
+        return 0;
+    }
+
+    private static int RunNext(string dbPath, string? tierArg, int maxChars, int maxEntries)
     {
         var tier = Enum.TryParse<TranslationTier>(tierArg, true, out var parsed)
             ? parsed
             : TranslationTier.L1_CoreSkeleton;
 
         using var store = new SqliteStore(dbPath);
-        var chunk = store.GetNextWorkChunk(tier);
+        var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries);
         Console.WriteLine(JsonSerializer.Serialize(new { ok = true, chunk }, JsonOpts));
         return 0;
     }
@@ -93,6 +107,13 @@ public static class Program
         return 0;
     }
 
+    private static int RunMcp(string dbPath)
+    {
+        var server = new McpServer(dbPath);
+        server.Run(Console.In, Console.Out);
+        return 0;
+    }
+
     private static int Fail(string error)
     {
         Console.WriteLine(JsonSerializer.Serialize(new { ok = false, error }, JsonOpts));
@@ -105,9 +126,11 @@ public static class Program
             EraTrans v2 — AI-Agent Native ERA Localization Tool
             Commands:
               init    --game <dir> --db <path>     Analyze call graph & extract deduplicated SQLite DB
+              stats   --db <path>                  Show L0-L3 translation progress statistics
               next    --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
               commit  --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
               export  --db <path> --out <file>     Export non-destructive runtime overlay.json
+              mcp     [--db <path>]                Run stdio MCP Server for AI Agents
             """);
     }
 }
