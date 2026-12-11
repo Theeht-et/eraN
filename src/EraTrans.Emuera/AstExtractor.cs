@@ -105,6 +105,9 @@ public sealed partial class AstExtractor
     [GeneratedRegex(@"%[^%]+%|\{[^}]+\}|\\@[^@]+\\@")]
     private static partial Regex PlaceholderRegex();
 
+    [GeneratedRegex(@"""[^""]*""")]
+    private static partial Regex QuotedLiteralInPlaceholderRegex();
+
     [GeneratedRegex(@"^@([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)")]
     private static partial Regex FuncDefRegex();
 
@@ -479,7 +482,8 @@ public sealed partial class AstExtractor
         {
             string str = sst.Str;
             int idx = !string.IsNullOrEmpty(str) ? rawLine.IndexOf(str, StringComparison.Ordinal) : -1;
-            return idx >= 0 ? (str, idx, idx + str.Length) : (str, 0, str.Length);
+            if (idx >= 0)
+                return (str, idx, idx + str.Length);
         }
 
         var (afterCmd, baseStart, _) = ExtractPayloadAfterKeyword(rawLine, instr.FunctionCode.ToString());
@@ -496,12 +500,14 @@ public sealed partial class AstExtractor
             if (htmlArg.IsConst && !string.IsNullOrEmpty(htmlArg.ConstStr))
             {
                 int idx = rawLine.IndexOf(htmlArg.ConstStr, StringComparison.Ordinal);
-                return idx >= 0 ? (htmlArg.ConstStr, idx, idx + htmlArg.ConstStr.Length) : (htmlArg.ConstStr, 0, htmlArg.ConstStr.Length);
+                if (idx >= 0)
+                    return (htmlArg.ConstStr, idx, idx + htmlArg.ConstStr.Length);
             }
             if (htmlArg.Str is SingleStrTerm sst)
             {
                 int idx = rawLine.IndexOf(sst.Str, StringComparison.Ordinal);
-                return idx >= 0 ? (sst.Str, idx, idx + sst.Str.Length) : (sst.Str, 0, sst.Str.Length);
+                if (idx >= 0)
+                    return (sst.Str, idx, idx + sst.Str.Length);
             }
         }
 
@@ -1062,7 +1068,9 @@ public sealed partial class AstExtractor
     {
         var matches = PlaceholderRegex().Matches(text);
         if (matches.Count == 0) return string.Empty;
-        return string.Join("|", matches.Select(m => m.Value).OrderBy(v => v, StringComparer.Ordinal));
+        return string.Join("|", matches
+            .Select(m => QuotedLiteralInPlaceholderRegex().Replace(m.Value, "\"\""))
+            .OrderBy(v => v, StringComparer.Ordinal));
     }
 
     public static TranslationTier ClassifyTier(string relFile, bool isReachable)

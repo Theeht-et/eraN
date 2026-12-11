@@ -517,4 +517,51 @@ public sealed class AstAndStoreTests
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void PrintButton_ConstantFoldedInterpolation_ExtractsRawSpanAndWritesBackCleanly()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_btn_src_{Guid.NewGuid():N}");
+        string outDir = Path.Combine(Path.GetTempPath(), $"era_btn_out_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(erbDir, "NEWGAME.ERB"), """
+            @EVENTFIRST
+            PRINTBUTTON @"%"1.　一人減らす　　",30,LEFT%%"(二人で開始)",40,RIGHT%", 1
+            """);
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,体力\n");
+        string dbPath = Path.Combine(root, "eratrans.db");
+
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            var chunk = store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton)!;
+            var btnItem = chunk.Items.Single(i => i.CommandKind == "PRINTBUTTON");
+            Assert.Equal("""%"1.　一人減らす　　",30,LEFT%%"(二人で開始)",40,RIGHT%""", btnItem.Original);
+
+            var commitReport = store.CommitTranslations(
+                [new AgentCommitItem(btnItem.Hash, """%"1.　减少一人　　",30,LEFT%%"(两人开始)",40,RIGHT%""")],
+                strict: true);
+            Assert.Equal(1, commitReport.AcceptedCount);
+
+            var wbReport = new SourceWriteBack().ApplyToDirectory(root, outDir, store.GetWriteBackOccurrences());
+            Assert.Equal(1, wbReport.AppliedOccurrences);
+            Assert.Equal(0, wbReport.SkippedOccurrences);
+            Assert.Empty(wbReport.Warnings);
+
+            string patched = File.ReadAllText(Path.Combine(outDir, "ERB", "SYSTEM", "NEWGAME.ERB"));
+            Assert.Contains("""PRINTBUTTON @"%"1.　减少一人　　",30,LEFT%%"(两人开始)",40,RIGHT%", 1""", patched);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            if (Directory.Exists(outDir)) Directory.Delete(outDir, recursive: true);
+        }
+    }
 }
