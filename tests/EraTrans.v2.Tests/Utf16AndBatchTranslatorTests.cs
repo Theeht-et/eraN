@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Text;
 using System.Text.Json;
 using EraTrans.Core.Models;
@@ -13,8 +14,9 @@ public sealed class Utf16AndBatchTranslatorTests
     private sealed class ScriptedLlmClient : ILlmClient
     {
         private readonly Func<string, string, int, string> _handler;
-        public int CallCount { get; private set; }
-        public List<(string System, string User)> Calls { get; } = [];
+        private int _callCount;
+        public int CallCount => _callCount;
+        public ConcurrentQueue<(string System, string User)> Calls { get; } = new();
 
         public ScriptedLlmClient(Func<string, string, int, string> handler)
         {
@@ -23,9 +25,9 @@ public sealed class Utf16AndBatchTranslatorTests
 
         public Task<string> CompleteAsync(string systemPrompt, string userPrompt, CancellationToken ct = default)
         {
-            CallCount++;
-            Calls.Add((systemPrompt, userPrompt));
-            return Task.FromResult(_handler(systemPrompt, userPrompt, CallCount));
+            int idx = Interlocked.Increment(ref _callCount);
+            Calls.Enqueue((systemPrompt, userPrompt));
+            return Task.FromResult(_handler(systemPrompt, userPrompt, idx));
         }
     }
 
@@ -147,7 +149,8 @@ public sealed class Utf16AndBatchTranslatorTests
             var translator = new BatchTranslator(store, llm);
             var report = await translator.RunAsync(new BatchTranslateOptions(
                 Tier: TranslationTier.L1_CoreSkeleton,
-                MaxChunks: 1));
+                MaxChunks: 1,
+                CsvFirst: false));
 
             Assert.False(report.DryRun);
             Assert.False(report.StoppedDueToZeroProgress);
@@ -157,6 +160,131 @@ public sealed class Utf16AndBatchTranslatorTests
             Assert.Equal(0, report.RejectedCount);
             Assert.True(report.AcceptedCount >= 2);
             Assert.Equal(2, llm.CallCount);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task BatchTranslator_CsvFirstPhase_TranslatesCsvAndInjectsGlossaryHintsIntoErb()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_bt_csv_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+            @EVENTFIRST
+            PRINTFORML %CALLNAME:MASTER%の体力が回復した
+            """);
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,体力\n");
+        string dbPath = Path.Combine(root, "eratrans.db");
+
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            var progressPhases = new List<string>();
+            var llm = new ScriptedLlmClient((_, userPrompt, callIdx) =>
+            {
+                using var doc = JsonDocument.Parse(userPrompt);
+                var items = doc.RootElement.GetProperty("items");
+                if (callIdx == 1)
+                {
+                    Assert.Equal("CSV/Abl.csv", doc.RootElement.GetProperty("relFile").GetString());
+                    string csvHash = items[0].GetProperty("hash").GetString()!;
+                    return JsonSerializer.Serialize(new[]
+                    {
+                        new { hash = csvHash, translation = "体力值" }
+                    });
+                }
+
+                // Phase 2 ERB chunk must automatically receive the CSV translation as a GlossaryHint!
+                Assert.Equal("ERB/SYSTEM/MAIN.ERB", doc.RootElement.GetProperty("relFile").GetString());
+                var hints = doc.RootElement.GetProperty("glossaryHints");
+                Assert.True(hints.GetArrayLength() > 0);
+                Assert.Contains("体力值", hints.ToString());
+
+                string erbHash = items[0].GetProperty("hash").GetString()!;
+                return JsonSerializer.Serialize(new[]
+                {
+                    new { hash = erbHash, translation = "%CALLNAME:MASTER%的体力值恢复了" }
+                });
+            });
+
+            var translator = new BatchTranslator(store, llm);
+            var report = await translator.RunAsync(
+                new BatchTranslateOptions(Tier: TranslationTier.L1_CoreSkeleton, CsvFirst: true),
+                onProgress: p => progressPhases.Add(p.Phase));
+
+            Assert.Equal(2, report.ChunksProcessed);
+            Assert.Equal(1, report.CsvGlossaryAccepted);
+            Assert.Equal(2, report.AcceptedCount);
+            Assert.Equal(0, report.RejectedCount);
+            Assert.Equal(["CSV-Glossary", "ERB"], progressPhases);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public async Task BatchTranslator_ConcurrentWorkers_ProcessWithoutDuplicateDispatch()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_bt_conc_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        Directory.CreateDirectory(erbDir);
+
+        File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+            @EVENTFIRST
+            PRINTW メッセージ一
+            PRINTW メッセージ二
+            PRINTW メッセージ三
+            PRINTW メッセージ四
+            """);
+        string dbPath = Path.Combine(root, "eratrans.db");
+
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            var seenHashes = new ConcurrentDictionary<string, int>(StringComparer.Ordinal);
+            var llm = new ScriptedLlmClient((_, userPrompt, _) =>
+            {
+                Thread.Sleep(20);
+                using var doc = JsonDocument.Parse(userPrompt);
+                var items = doc.RootElement.GetProperty("items");
+                var outList = new List<object>();
+                foreach (var item in items.EnumerateArray())
+                {
+                    string h = item.GetProperty("hash").GetString()!;
+                    seenHashes.AddOrUpdate(h, 1, (_, c) => c + 1);
+                    outList.Add(new { hash = h, translation = $"已译_{h[..6]}" });
+                }
+                return JsonSerializer.Serialize(outList);
+            });
+
+            var translator = new BatchTranslator(store, llm);
+            var report = await translator.RunAsync(new BatchTranslateOptions(
+                Tier: TranslationTier.L1_CoreSkeleton,
+                MaxEntries: 1,
+                Concurrency: 3,
+                CsvFirst: false));
+
+            Assert.Equal(3, report.ConcurrencyUsed);
+            Assert.Equal(4, report.ChunksProcessed);
+            Assert.Equal(4, report.AcceptedCount);
+            Assert.False(report.StoppedDueToZeroProgress);
+            Assert.Equal(4, seenHashes.Count);
+            Assert.All(seenHashes.Values, count => Assert.Equal(1, count));
         }
         finally
         {

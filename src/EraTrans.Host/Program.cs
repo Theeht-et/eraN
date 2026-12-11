@@ -60,6 +60,8 @@ public static class Program
                     maxChars: int.TryParse(GetArg("--max-chars"), out int tmc) ? tmc : 4000,
                     maxEntries: int.TryParse(GetArg("--max-entries"), out int tme) ? tme : 40,
                     maxChunks: int.TryParse(GetArg("--max-chunks"), out int tmch) ? tmch : 0,
+                    concurrency: int.TryParse(GetArg("--concurrency"), out int tcon) ? tcon : 1,
+                    csvFirst: !args.Contains("--no-csv-first"),
                     dryRun: args.Contains("--dry-run")),
                 "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
                 "apply" => RunApply(GetArg("--game"), GetArg("--db") ?? "eratrans.db", GetArg("--out")),
@@ -140,6 +142,8 @@ public static class Program
         int maxChars,
         int maxEntries,
         int maxChunks,
+        int concurrency,
+        bool csvFirst,
         bool dryRun)
     {
         var tier = Enum.TryParse<TranslationTier>(tierArg, true, out var parsed)
@@ -159,9 +163,21 @@ public static class Program
             MaxChars: maxChars,
             MaxEntries: maxEntries,
             MaxChunks: maxChunks,
+            Concurrency: concurrency,
+            CsvFirst: csvFirst,
             DryRun: dryRun);
 
-        var report = translator.RunAsync(options).GetAwaiter().GetResult();
+        var progressLock = new object();
+        var report = translator.RunAsync(options, p =>
+        {
+            lock (progressLock)
+            {
+                string repairedTag = p.ChunkRepaired > 0 ? $" (repaired {p.ChunkRepaired})" : "";
+                Console.Error.WriteLine(
+                    $"[{p.Phase}] #{p.ChunksProcessed} {p.RelFile} | +{p.ChunkAccepted}/{p.ChunkAttempted}{repairedTag} | total={p.TotalAccepted} | pending={p.TotalPendingRemaining} | {p.Elapsed.TotalSeconds:F1}s");
+            }
+        }).GetAwaiter().GetResult();
+
         Console.WriteLine(JsonSerializer.Serialize(new
         {
             ok = !report.StoppedDueToZeroProgress,
@@ -241,9 +257,10 @@ public static class Program
               stats     --db <path>                  Show L0-L3 translation progress statistics
               next      --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
               commit    --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
-              translate --db <path> [--tier L1_...]  Run automated LLM batch translation with placeholder retry
+              translate --db <path> [--tier L1_...]  Run automated LLM batch translation with CSV-first glossary & retry
                         [--api-base <url>] [--api-key <key>] [--model <name>]
-                        [--max-chars 4000] [--max-entries 40] [--max-chunks 0] [--dry-run]
+                        [--max-chars 4000] [--max-entries 40] [--max-chunks 0]
+                        [--concurrency 1] [--no-csv-first] [--dry-run]
               export    --db <path> --out <file>     Export non-destructive runtime overlay.json
               apply     --game <dir> --db <path> --out <dir>  Write translations back to a copy of ERB/CSV
               glossary-list --db <path> [--table T] [--translated-only]  List glossary terms

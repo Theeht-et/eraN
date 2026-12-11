@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Net;
 using System.Net.Http.Headers;
 using System.Text;
@@ -120,7 +121,21 @@ public sealed record BatchTranslateOptions(
     int MaxChars = 4000,
     int MaxEntries = 40,
     int MaxChunks = 0,
+    int Concurrency = 1,
+    bool CsvFirst = true,
     bool DryRun = false
+);
+
+public sealed record BatchProgressUpdate(
+    string Phase,
+    int ChunksProcessed,
+    int ChunkAccepted,
+    int ChunkAttempted,
+    int ChunkRepaired,
+    int TotalAccepted,
+    int TotalPendingRemaining,
+    TimeSpan Elapsed,
+    string RelFile
 );
 
 public sealed record BatchTranslateReport(
@@ -133,6 +148,9 @@ public sealed record BatchTranslateReport(
     int RetriedCount,
     int RepairedCount,
     int PropagatedOccurrences,
+    int CsvGlossaryAccepted,
+    int ConcurrencyUsed,
+    double ElapsedSeconds,
     bool StoppedDueToZeroProgress,
     IReadOnlyList<string> Warnings,
     string? SampleSystemPrompt = null,
@@ -150,6 +168,7 @@ public sealed class BatchTranslator
 
     private readonly SqliteStore _store;
     private readonly ILlmClient? _llm;
+    private readonly SemaphoreSlim _storeLock = new(1, 1);
 
     public BatchTranslator(SqliteStore store, ILlmClient? llmClient)
     {
@@ -157,9 +176,15 @@ public sealed class BatchTranslator
         _llm = llmClient;
     }
 
-    public async Task<BatchTranslateReport> RunAsync(BatchTranslateOptions options, CancellationToken ct = default)
+    public async Task<BatchTranslateReport> RunAsync(
+        BatchTranslateOptions options,
+        Action<BatchProgressUpdate>? onProgress = null,
+        CancellationToken ct = default)
     {
+        var sw = Stopwatch.StartNew();
+        int concurrency = Math.Max(1, options.Concurrency);
         var warnings = new List<string>();
+
         int chunksProcessed = 0;
         int itemsAttempted = 0;
         int acceptedTotal = 0;
@@ -167,13 +192,21 @@ public sealed class BatchTranslator
         int retriedTotal = 0;
         int repairedTotal = 0;
         int propagatedTotal = 0;
+        int csvGlossaryAccepted = 0;
         bool stoppedZeroProgress = false;
         string? sampleSys = null;
         string? sampleUser = null;
 
         if (options.DryRun)
         {
-            var chunk = _store.GetNextWorkChunk(options.Tier, options.MaxChars, options.MaxEntries);
+            AgentWorkChunk? chunk = null;
+            if (options.CsvFirst)
+            {
+                chunk = _store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton, options.MaxChars, options.MaxEntries, csvOnly: true)
+                        ?? _store.GetNextWorkChunk(options.Tier, options.MaxChars, options.MaxEntries, csvOnly: true);
+            }
+            chunk ??= _store.GetNextWorkChunk(options.Tier, options.MaxChars, options.MaxEntries);
+
             if (chunk is not null)
             {
                 sampleSys = BuildSystemPrompt();
@@ -192,6 +225,9 @@ public sealed class BatchTranslator
                 RetriedCount: 0,
                 RepairedCount: 0,
                 PropagatedOccurrences: 0,
+                CsvGlossaryAccepted: 0,
+                ConcurrencyUsed: concurrency,
+                ElapsedSeconds: Math.Round(sw.Elapsed.TotalSeconds, 2),
                 StoppedDueToZeroProgress: false,
                 Warnings: warnings,
                 SampleSystemPrompt: sampleSys,
@@ -202,78 +238,208 @@ public sealed class BatchTranslator
         if (_llm is null)
             throw new InvalidOperationException("ILlmClient is required when DryRun is false.");
 
-        while (options.MaxChunks <= 0 || chunksProcessed < options.MaxChunks)
+        var excludedHashes = new HashSet<string>(StringComparer.Ordinal);
+
+        async Task RunPhaseAsync(TranslationTier phaseTier, string phaseName, bool? csvOnly)
         {
-            ct.ThrowIfCancellationRequested();
+            int claimedInPhase = 0;
+            using var phaseCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
 
-            var chunk = _store.GetNextWorkChunk(options.Tier, options.MaxChars, options.MaxEntries);
-            if (chunk is null) break;
-
-            chunksProcessed++;
-            itemsAttempted += chunk.Items.Count;
-
-            string sysPrompt = BuildSystemPrompt();
-            string userPrompt = BuildUserPrompt(chunk);
-            sampleSys ??= sysPrompt;
-            sampleUser ??= userPrompt;
-
-            string rawResponse = await _llm.CompleteAsync(sysPrompt, userPrompt, ct).ConfigureAwait(false);
-            var validHashes = chunk.Items.Select(i => i.Hash).ToHashSet(StringComparer.Ordinal);
-            var parsedItems = ParseCommitItems(rawResponse, validHashes);
-
-            int chunkAccepted = 0;
-            int chunkUnresolvedRejected = 0;
-
-            if (parsedItems.Count > 0)
+            async Task WorkerAsync()
             {
-                var commitReport = _store.CommitTranslations(parsedItems, strict: true);
-                chunkAccepted += commitReport.AcceptedCount;
-                propagatedTotal += commitReport.PropagatedOccurrences;
-
-                if (commitReport.RejectedCount > 0)
+                while (!phaseCts.Token.IsCancellationRequested)
                 {
-                    retriedTotal += commitReport.RejectedCount;
-                    var itemByHash = chunk.Items.ToDictionary(i => i.Hash, StringComparer.Ordinal);
-                    var retryUserPrompt = BuildRepairPrompt(commitReport.Rejections, itemByHash, parsedItems);
-                    string repairResponse = await _llm.CompleteAsync(sysPrompt, retryUserPrompt, ct).ConfigureAwait(false);
-
-                    var rejectedHashes = commitReport.Rejections.Select(r => r.Hash).ToHashSet(StringComparer.Ordinal);
-                    var repairedItems = ParseCommitItems(repairResponse, rejectedHashes);
-
-                    if (repairedItems.Count > 0)
+                    AgentWorkChunk? chunk;
+                    await _storeLock.WaitAsync(phaseCts.Token).ConfigureAwait(false);
+                    try
                     {
-                        var repairReport = _store.CommitTranslations(repairedItems, strict: true);
-                        chunkAccepted += repairReport.AcceptedCount;
-                        repairedTotal += repairReport.AcceptedCount;
-                        propagatedTotal += repairReport.PropagatedOccurrences;
-                        chunkUnresolvedRejected = repairReport.RejectedCount;
+                        if (stoppedZeroProgress) break;
+                        if (options.MaxChunks > 0 && chunksProcessed + claimedInPhase >= options.MaxChunks)
+                            break;
 
-                        foreach (var rej in repairReport.Rejections)
+                        chunk = _store.GetNextWorkChunk(
+                            phaseTier,
+                            options.MaxChars,
+                            options.MaxEntries,
+                            csvOnly: csvOnly,
+                            excludeHashes: excludedHashes);
+
+                        if (chunk is null) break;
+
+                        claimedInPhase++;
+                        foreach (var item in chunk.Items)
+                            excludedHashes.Add(item.Hash);
+                    }
+                    finally
+                    {
+                        _storeLock.Release();
+                    }
+
+                    string sysPrompt = BuildSystemPrompt();
+                    string userPrompt = BuildUserPrompt(chunk);
+                    string rawResponse = await _llm.CompleteAsync(sysPrompt, userPrompt, phaseCts.Token).ConfigureAwait(false);
+
+                    var validHashes = chunk.Items.Select(i => i.Hash).ToHashSet(StringComparer.Ordinal);
+                    var parsedItems = ParseCommitItems(rawResponse, validHashes);
+
+                    int chunkAccepted = 0;
+                    int chunkRetried = 0;
+                    int chunkRepaired = 0;
+                    int chunkUnresolvedRejected = 0;
+                    int chunkPropagated = 0;
+                    var chunkWarnings = new List<string>();
+                    var committedHashes = new HashSet<string>(StringComparer.Ordinal);
+
+                    if (parsedItems.Count > 0)
+                    {
+                        CommitReport commitReport;
+                        await _storeLock.WaitAsync(phaseCts.Token).ConfigureAwait(false);
+                        try
                         {
-                            warnings.Add($"Chunk {chunk.ChunkId} hash {rej.Hash} still rejected after retry: {rej.Reason}");
+                            commitReport = _store.CommitTranslations(parsedItems, strict: true);
+                        }
+                        finally
+                        {
+                            _storeLock.Release();
+                        }
+
+                        chunkAccepted += commitReport.AcceptedCount;
+                        chunkPropagated += commitReport.PropagatedOccurrences;
+                        var rejectedSet = commitReport.Rejections.Select(r => r.Hash).ToHashSet(StringComparer.Ordinal);
+                        foreach (var p in parsedItems)
+                        {
+                            if (!rejectedSet.Contains(p.Hash))
+                                committedHashes.Add(p.Hash);
+                        }
+
+                        if (commitReport.RejectedCount > 0)
+                        {
+                            chunkRetried = commitReport.RejectedCount;
+                            var itemByHash = chunk.Items.ToDictionary(i => i.Hash, StringComparer.Ordinal);
+                            var retryUserPrompt = BuildRepairPrompt(commitReport.Rejections, itemByHash, parsedItems);
+                            string repairResponse = await _llm.CompleteAsync(sysPrompt, retryUserPrompt, phaseCts.Token).ConfigureAwait(false);
+
+                            var repairedItems = ParseCommitItems(repairResponse, rejectedSet);
+                            if (repairedItems.Count > 0)
+                            {
+                                CommitReport repairReport;
+                                await _storeLock.WaitAsync(phaseCts.Token).ConfigureAwait(false);
+                                try
+                                {
+                                    repairReport = _store.CommitTranslations(repairedItems, strict: true);
+                                }
+                                finally
+                                {
+                                    _storeLock.Release();
+                                }
+
+                                chunkAccepted += repairReport.AcceptedCount;
+                                chunkRepaired = repairReport.AcceptedCount;
+                                chunkPropagated += repairReport.PropagatedOccurrences;
+                                chunkUnresolvedRejected = repairReport.RejectedCount;
+
+                                var stillRejected = repairReport.Rejections.Select(r => r.Hash).ToHashSet(StringComparer.Ordinal);
+                                foreach (var r in repairedItems)
+                                {
+                                    if (!stillRejected.Contains(r.Hash))
+                                        committedHashes.Add(r.Hash);
+                                }
+
+                                foreach (var rej in repairReport.Rejections)
+                                {
+                                    chunkWarnings.Add($"Chunk {chunk.ChunkId} hash {rej.Hash} still rejected after retry: {rej.Reason}");
+                                }
+                            }
+                            else
+                            {
+                                chunkUnresolvedRejected = commitReport.RejectedCount;
+                                chunkWarnings.Add($"Chunk {chunk.ChunkId} repair response returned 0 valid items for {commitReport.RejectedCount} rejected hashes.");
+                            }
                         }
                     }
                     else
                     {
-                        chunkUnresolvedRejected = commitReport.RejectedCount;
-                        warnings.Add($"Chunk {chunk.ChunkId} repair response returned 0 valid items for {commitReport.RejectedCount} rejected hashes.");
+                        chunkWarnings.Add($"Chunk {chunk.ChunkId} returned 0 parseable translation items.");
                     }
+
+                    BatchProgressUpdate? progressUpdate = null;
+                    await _storeLock.WaitAsync(CancellationToken.None).ConfigureAwait(false);
+                    try
+                    {
+                        chunksProcessed++;
+                        itemsAttempted += chunk.Items.Count;
+                        acceptedTotal += chunkAccepted;
+                        rejectedTotal += chunkUnresolvedRejected;
+                        retriedTotal += chunkRetried;
+                        repairedTotal += chunkRepaired;
+                        propagatedTotal += chunkPropagated;
+                        if (csvOnly == true) csvGlossaryAccepted += chunkAccepted;
+
+                        sampleSys ??= sysPrompt;
+                        sampleUser ??= userPrompt;
+                        warnings.AddRange(chunkWarnings);
+
+                        // Committed items are no longer pending in DB; keep unaccepted hashes excluded for this run
+                        foreach (string h in committedHashes)
+                            excludedHashes.Remove(h);
+
+                        if (chunkAccepted == 0)
+                        {
+                            stoppedZeroProgress = true;
+                            warnings.Add($"Stopped at chunk {chunk.ChunkId}: 0 items accepted (zero-progress guard).");
+                            phaseCts.Cancel();
+                        }
+
+                        if (onProgress is not null)
+                        {
+                            int pendingRemaining = _store.GetStats().Tiers
+                                .FirstOrDefault(t => t.Tier == options.Tier)?.Pending ?? 0;
+                            progressUpdate = new BatchProgressUpdate(
+                                Phase: phaseName,
+                                ChunksProcessed: chunksProcessed,
+                                ChunkAccepted: chunkAccepted,
+                                ChunkAttempted: chunk.Items.Count,
+                                ChunkRepaired: chunkRepaired,
+                                TotalAccepted: acceptedTotal,
+                                TotalPendingRemaining: pendingRemaining,
+                                Elapsed: sw.Elapsed,
+                                RelFile: chunk.RelFile
+                            );
+                        }
+                    }
+                    finally
+                    {
+                        _storeLock.Release();
+                    }
+
+                    if (progressUpdate is not null)
+                        onProgress?.Invoke(progressUpdate);
                 }
             }
-            else
-            {
-                warnings.Add($"Chunk {chunk.ChunkId} returned 0 parseable translation items.");
-            }
 
-            acceptedTotal += chunkAccepted;
-            rejectedTotal += chunkUnresolvedRejected;
-
-            if (chunkAccepted == 0)
+            var workers = Enumerable.Range(0, concurrency).Select(_ => Task.Run(WorkerAsync, phaseCts.Token)).ToArray();
+            try
             {
-                stoppedZeroProgress = true;
-                warnings.Add($"Stopped at chunk {chunk.ChunkId}: 0 items accepted (zero-progress guard).");
-                break;
+                await Task.WhenAll(workers).ConfigureAwait(false);
             }
+            catch (OperationCanceledException) when (stoppedZeroProgress && !ct.IsCancellationRequested)
+            {
+                // Expected when zero-progress guard cancels sibling workers
+            }
+        }
+
+        if (options.CsvFirst)
+        {
+            await RunPhaseAsync(TranslationTier.L1_CoreSkeleton, "CSV-Glossary", csvOnly: true).ConfigureAwait(false);
+            if (!stoppedZeroProgress && options.Tier != TranslationTier.L1_CoreSkeleton)
+            {
+                await RunPhaseAsync(options.Tier, "CSV-Glossary", csvOnly: true).ConfigureAwait(false);
+            }
+        }
+
+        if (!stoppedZeroProgress)
+        {
+            await RunPhaseAsync(options.Tier, "ERB", csvOnly: options.CsvFirst ? false : null).ConfigureAwait(false);
         }
 
         return new BatchTranslateReport(
@@ -286,6 +452,9 @@ public sealed class BatchTranslator
             RetriedCount: retriedTotal,
             RepairedCount: repairedTotal,
             PropagatedOccurrences: propagatedTotal,
+            CsvGlossaryAccepted: csvGlossaryAccepted,
+            ConcurrencyUsed: concurrency,
+            ElapsedSeconds: Math.Round(sw.Elapsed.TotalSeconds, 2),
             StoppedDueToZeroProgress: stoppedZeroProgress,
             Warnings: warnings,
             SampleSystemPrompt: sampleSys,

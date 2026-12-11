@@ -218,20 +218,35 @@ public sealed class SqliteStore : IDisposable
         return true;
     }
 
-    public AgentWorkChunk? GetNextWorkChunk(TranslationTier tier, int maxChars = 6000, int maxEntries = 80)
+    public AgentWorkChunk? GetNextWorkChunk(
+        TranslationTier tier,
+        int maxChars = 6000,
+        int maxEntries = 80,
+        bool? csvOnly = null,
+        IReadOnlySet<string>? excludeHashes = null)
     {
+        string csvFilter = csvOnly switch
+        {
+            true => "AND o.command_kind = 'CSV'",
+            false => "AND o.command_kind != 'CSV'",
+            null => ""
+        };
+        int fetchLimit = excludeHashes is { Count: > 0 }
+            ? maxEntries + excludeHashes.Count
+            : maxEntries;
+
         using var cmd = _conn.CreateCommand();
-        cmd.CommandText = """
+        cmd.CommandText = $"""
             SELECT t.text_hash, t.original, o.rel_file, o.func_name, o.branch_path, o.csv_field, o.command_kind, o.block_label
             FROM texts t
             JOIN occurrences o ON o.text_hash = t.text_hash
-            WHERE t.stage = 0 AND t.tier = $tier
+            WHERE t.stage = 0 AND t.tier = $tier {csvFilter}
             GROUP BY t.text_hash
             ORDER BY o.rel_file, o.func_name, o.line_no
             LIMIT $limit;
             """;
         cmd.Parameters.AddWithValue("$tier", (int)tier);
-        cmd.Parameters.AddWithValue("$limit", maxEntries);
+        cmd.Parameters.AddWithValue("$limit", fetchLimit);
 
         var items = new List<AgentWorkItem>();
         int totalChars = 0;
@@ -242,7 +257,11 @@ public sealed class SqliteStore : IDisposable
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
+            string hash = reader.GetString(0);
+            if (excludeHashes is not null && excludeHashes.Contains(hash)) continue;
+
             string orig = reader.GetString(1);
+            if (items.Count >= maxEntries) break;
             if (items.Count > 0 && totalChars + orig.Length > maxChars) break;
 
             firstFunc ??= reader.GetString(3);
@@ -253,7 +272,7 @@ public sealed class SqliteStore : IDisposable
             string? csvField = reader.IsDBNull(5) ? null : reader.GetString(5);
 
             items.Add(new AgentWorkItem(
-                Hash: reader.GetString(0),
+                Hash: hash,
                 Original: orig,
                 BranchPath: branch,
                 CsvField: csvField,
