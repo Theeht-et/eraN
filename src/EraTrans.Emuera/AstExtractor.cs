@@ -111,6 +111,9 @@ public sealed partial class AstExtractor
     [GeneratedRegex(@"^(?:CALL|CALLFORM|JUMP|JUMPFORM|TRYCALL|TRYCALLFORM|TRYCCALL|TRYCCALLFORM|TRYJUMP|TRYJUMPFORM|CALLEVENT|CALLF|CALLFORMF)\s+([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)", RegexOptions.IgnoreCase)]
     private static partial Regex CallTargetRegex();
 
+    [GeneratedRegex(@"^(?:CALLFORM|JUMPFORM|TRYCALLFORM|TRYCCALLFORM|TRYJUMPFORM|CALLFORMF)\s+([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]{3,})[{％%]", RegexOptions.IgnoreCase)]
+    private static partial Regex DynamicCallPrefixRegex();
+
     [GeneratedRegex(@"^(PRINT(?:FORM|FORMW|FORML|FORMLC|PLAINFORM|PLAIN|SINGLEFORM|SINGLE|BUTTONLC|BUTTONC|BUTTON|W|L|C|S|V|D|K|DATA|DATAL)?|HTML_PRINT|DRAWLINEFORM|REUSELASTLINE|DATAFORM|DATA)\b(.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex PrintCmdRegex();
 
@@ -224,12 +227,14 @@ public sealed partial class AstExtractor
 
             var funcMeta = new Dictionary<string, (string RelFile, int LineCount, bool IsEvent)>(StringComparer.OrdinalIgnoreCase);
             var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+            var dynamicCallPrefixes = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var label in allLabels)
             {
                 string fn = label.LabelName;
                 string rel = GetRelFile(label.Position);
                 callEdges.TryAdd(fn, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
+                dynamicCallPrefixes.TryAdd(fn, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
 
                 int count = 1;
                 LogicalLine? cur = label.NextLine;
@@ -238,7 +243,7 @@ public sealed partial class AstExtractor
                     count++;
                     if (cur is InstructionLine instr)
                     {
-                        CollectCallTargets(instr, callEdges[fn], GetRawLine(instr.Position));
+                        CollectCallTargets(instr, callEdges[fn], dynamicCallPrefixes[fn], GetRawLine(instr.Position));
                     }
                     cur = cur.NextLine;
                 }
@@ -253,7 +258,7 @@ public sealed partial class AstExtractor
                 }
             }
 
-            var reachable = ComputeReachableFunctions(funcMeta.Keys, callEdges, fn => funcMeta[fn].IsEvent);
+            var reachable = ComputeReachableFunctions(funcMeta.Keys, callEdges, fn => funcMeta[fn].IsEvent, dynamicCallPrefixes);
 
             foreach (var (fn, (rel, lineCount, _)) in funcMeta)
             {
@@ -399,7 +404,7 @@ public sealed partial class AstExtractor
         return inspected;
     }
 
-    private static void CollectCallTargets(InstructionLine instr, HashSet<string> targets, string rawLine)
+    private static void CollectCallTargets(InstructionLine instr, HashSet<string> targets, HashSet<string> dynamicPrefixes, string rawLine)
     {
         if (instr.Argument is SpCallArgment callArg)
         {
@@ -430,9 +435,18 @@ public sealed partial class AstExtractor
 
         if (!string.IsNullOrWhiteSpace(rawLine))
         {
-            var cm = CallTargetRegex().Match(rawLine.Trim());
-            if (cm.Success)
-                targets.Add(cm.Groups[1].Value);
+            string trimmed = rawLine.Trim();
+            var dm = DynamicCallPrefixRegex().Match(trimmed);
+            if (dm.Success)
+            {
+                dynamicPrefixes.Add(dm.Groups[1].Value);
+            }
+            else
+            {
+                var cm = CallTargetRegex().Match(trimmed);
+                if (cm.Success)
+                    targets.Add(cm.Groups[1].Value);
+            }
         }
     }
 
@@ -587,11 +601,36 @@ public sealed partial class AstExtractor
     private static HashSet<string> ComputeReachableFunctions(
         IEnumerable<string> allFuncs,
         Dictionary<string, HashSet<string>> callEdges,
-        Func<string, bool>? extraRootPredicate = null)
+        Func<string, bool>? extraRootPredicate = null,
+        Dictionary<string, HashSet<string>>? dynamicCallPrefixes = null)
     {
         var funcSet = new HashSet<string>(allFuncs, StringComparer.OrdinalIgnoreCase);
         var reachable = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         var queue = new Queue<string>();
+
+        var prefixMatches = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (dynamicCallPrefixes != null)
+        {
+            foreach (var prefixes in dynamicCallPrefixes.Values)
+            {
+                foreach (string p in prefixes)
+                {
+                    prefixMatches.TryAdd(p, new List<string>());
+                }
+            }
+            if (prefixMatches.Count > 0)
+            {
+                var uniquePrefixes = prefixMatches.Keys.ToArray();
+                foreach (string fn in funcSet)
+                {
+                    foreach (string p in uniquePrefixes)
+                    {
+                        if (fn.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                            prefixMatches[p].Add(fn);
+                    }
+                }
+            }
+        }
 
         foreach (string fn in funcSet)
         {
@@ -607,11 +646,25 @@ public sealed partial class AstExtractor
         while (queue.Count > 0)
         {
             string cur = queue.Dequeue();
-            if (!callEdges.TryGetValue(cur, out var targets)) continue;
-            foreach (string nxt in targets)
+            if (callEdges.TryGetValue(cur, out var targets))
             {
-                if (funcSet.Contains(nxt) && reachable.Add(nxt))
-                    queue.Enqueue(nxt);
+                foreach (string nxt in targets)
+                {
+                    if (funcSet.Contains(nxt) && reachable.Add(nxt))
+                        queue.Enqueue(nxt);
+                }
+            }
+            if (dynamicCallPrefixes != null && dynamicCallPrefixes.TryGetValue(cur, out var prefixes))
+            {
+                foreach (string p in prefixes)
+                {
+                    if (!prefixMatches.TryGetValue(p, out var matched)) continue;
+                    foreach (string nxt in matched)
+                    {
+                        if (reachable.Add(nxt))
+                            queue.Enqueue(nxt);
+                    }
+                }
             }
         }
 
@@ -1015,8 +1068,12 @@ public sealed partial class AstExtractor
     public static TranslationTier ClassifyTier(string relFile, bool isReachable)
     {
         string norm = relFile.Replace('\\', '/');
-        if (!isReachable && norm.Contains("OLD FILE", StringComparison.OrdinalIgnoreCase))
+        if (!isReachable && (norm.Contains("OLD FILE", StringComparison.OrdinalIgnoreCase) ||
+                             norm.Contains("old_", StringComparison.OrdinalIgnoreCase) ||
+                             norm.Contains("_backup", StringComparison.OrdinalIgnoreCase)))
+        {
             return TranslationTier.L0_DeadOrNoise;
+        }
 
         if (norm.StartsWith("CSV/", StringComparison.OrdinalIgnoreCase))
         {
@@ -1036,9 +1093,31 @@ public sealed partial class AstExtractor
         }
 
         if (norm.Contains("口上", StringComparison.Ordinal) ||
-            norm.Contains("初期セット", StringComparison.Ordinal))
+            norm.Contains("初期セット", StringComparison.Ordinal) ||
+            norm.Contains("/KOJO", StringComparison.OrdinalIgnoreCase))
         {
             return TranslationTier.L3_BulkContentAndKojo;
+        }
+
+        if (isReachable && !norm.Contains("/DEBUG/", StringComparison.OrdinalIgnoreCase))
+        {
+            string fileStem = Path.GetFileNameWithoutExtension(norm);
+            if ((norm.Contains("/SYSTEM/", StringComparison.OrdinalIgnoreCase) &&
+                 !norm.Contains("/EVENT_DAILY/", StringComparison.OrdinalIgnoreCase)) ||
+                fileStem.Equals("SHOP", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.Equals("SHOP_LIFE", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.Equals("SHOP_SLG", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("TITLE", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("SYSTEM_TITLE", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("NEWGAME", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("NEWLOOP", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("SHOW_SHOP", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("USERSHOP", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("START_MESSAGE", StringComparison.OrdinalIgnoreCase) ||
+                fileStem.StartsWith("CONFIG", StringComparison.OrdinalIgnoreCase))
+            {
+                return TranslationTier.L1_CoreSkeleton;
+            }
         }
 
         return isReachable ? TranslationTier.L2_ReachableGameplay : TranslationTier.L0_DeadOrNoise;
