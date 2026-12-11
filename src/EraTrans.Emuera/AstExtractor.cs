@@ -1030,6 +1030,14 @@ public sealed partial class AstExtractor
         {
             content = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
         }
+        else if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
+        {
+            content = Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
+        }
+        else if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
+        {
+            content = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
+        }
         else
         {
             try

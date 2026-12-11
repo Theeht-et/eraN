@@ -2,6 +2,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using EraTrans.Core.Models;
 using EraTrans.Emuera;
+using EraTrans.Host.Translation;
 using EraTrans.Store;
 
 namespace EraTrans.Host;
@@ -42,6 +43,24 @@ public static class Program
                     int.TryParse(GetArg("--max-chars"), out int mc) ? mc : 6000,
                     int.TryParse(GetArg("--max-entries"), out int me) ? me : 80),
                 "commit" => RunCommit(GetArg("--db") ?? "eratrans.db"),
+                "translate" => RunTranslate(
+                    dbPath: GetArg("--db") ?? "eratrans.db",
+                    tierArg: GetArg("--tier"),
+                    apiBase: GetArg("--api-base")
+                        ?? Environment.GetEnvironmentVariable("ERATRANS_API_BASE")
+                        ?? Environment.GetEnvironmentVariable("OPENAI_API_BASE")
+                        ?? "https://api.openai.com/v1",
+                    apiKey: GetArg("--api-key")
+                        ?? Environment.GetEnvironmentVariable("ERATRANS_API_KEY")
+                        ?? Environment.GetEnvironmentVariable("OPENAI_API_KEY"),
+                    model: GetArg("--model")
+                        ?? Environment.GetEnvironmentVariable("ERATRANS_MODEL")
+                        ?? Environment.GetEnvironmentVariable("OPENAI_MODEL")
+                        ?? "gpt-4o-mini",
+                    maxChars: int.TryParse(GetArg("--max-chars"), out int tmc) ? tmc : 4000,
+                    maxEntries: int.TryParse(GetArg("--max-entries"), out int tme) ? tme : 40,
+                    maxChunks: int.TryParse(GetArg("--max-chunks"), out int tmch) ? tmch : 0,
+                    dryRun: args.Contains("--dry-run")),
                 "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
                 "apply" => RunApply(GetArg("--game"), GetArg("--db") ?? "eratrans.db", GetArg("--out")),
                 "glossary-list" => RunGlossaryList(
@@ -112,6 +131,47 @@ public static class Program
         return report.RejectedCount == 0 ? 0 : 2;
     }
 
+    private static int RunTranslate(
+        string dbPath,
+        string? tierArg,
+        string apiBase,
+        string? apiKey,
+        string model,
+        int maxChars,
+        int maxEntries,
+        int maxChunks,
+        bool dryRun)
+    {
+        var tier = Enum.TryParse<TranslationTier>(tierArg, true, out var parsed)
+            ? parsed
+            : TranslationTier.L1_CoreSkeleton;
+
+        if (!dryRun && string.IsNullOrWhiteSpace(apiKey))
+        {
+            return Fail("Missing API key (--api-key or ERATRANS_API_KEY / OPENAI_API_KEY)");
+        }
+
+        using var store = new SqliteStore(dbPath);
+        using var llmClient = dryRun ? null : new OpenAiCompatibleLlmClient(apiBase, apiKey!, model);
+        var translator = new BatchTranslator(store, llmClient);
+        var options = new BatchTranslateOptions(
+            Tier: tier,
+            MaxChars: maxChars,
+            MaxEntries: maxEntries,
+            MaxChunks: maxChunks,
+            DryRun: dryRun);
+
+        var report = translator.RunAsync(options).GetAwaiter().GetResult();
+        Console.WriteLine(JsonSerializer.Serialize(new
+        {
+            ok = !report.StoppedDueToZeroProgress,
+            dbPath,
+            model = dryRun ? null : model,
+            report
+        }, JsonOpts));
+        return report.StoppedDueToZeroProgress ? 2 : 0;
+    }
+
     private static int RunExport(string dbPath, string outPath)
     {
         using var store = new SqliteStore(dbPath);
@@ -177,15 +237,18 @@ public static class Program
         Console.WriteLine("""
             EraTrans v2 — AI-Agent Native ERA Localization Tool
             Commands:
-              init    --game <dir> --db <path>     Analyze call graph & extract deduplicated SQLite DB
-              stats   --db <path>                  Show L0-L3 translation progress statistics
-              next    --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
-              commit  --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
-              export  --db <path> --out <file>     Export non-destructive runtime overlay.json
-              apply   --game <dir> --db <path> --out <dir>  Write translations back to a copy of ERB/CSV
+              init      --game <dir> --db <path>     Analyze call graph & extract deduplicated SQLite DB
+              stats     --db <path>                  Show L0-L3 translation progress statistics
+              next      --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
+              commit    --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
+              translate --db <path> [--tier L1_...]  Run automated LLM batch translation with placeholder retry
+                        [--api-base <url>] [--api-key <key>] [--model <name>]
+                        [--max-chars 4000] [--max-entries 40] [--max-chunks 0] [--dry-run]
+              export    --db <path> --out <file>     Export non-destructive runtime overlay.json
+              apply     --game <dir> --db <path> --out <dir>  Write translations back to a copy of ERB/CSV
               glossary-list --db <path> [--table T] [--translated-only]  List glossary terms
               glossary-set  --db <path> [--table T --original O --translation X]  Upsert glossary terms
-              mcp     [--db <path>]                Run stdio MCP Server for AI Agents
+              mcp       [--db <path>]                Run stdio MCP Server for AI Agents
             """);
     }
 }
