@@ -4,5 +4,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\EraTrans.Core\EraTrans.Core.csproj" />
+    <ProjectReference Include="..\..\vendor\Emuera.Core\Emuera.Core.csproj" />
   </ItemGroup>
 </Project>
