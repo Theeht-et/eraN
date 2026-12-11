@@ -1,0 +1,18 @@
+{
+  "mcpServers": {
+    "eratrans": {
+      "command": "dotnet",
+      "args": [
+        "run",
+        "--project",
+        "src/EraTrans.Host",
+        "--configuration",
+        "Release",
+        "--",
+        "mcp",
+        "--db",
+        "eratrans.db"
+      ]
+    }
+  }
+}

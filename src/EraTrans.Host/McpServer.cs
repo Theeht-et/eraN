@@ -176,9 +176,12 @@ public sealed class McpServer
             : TranslationTier.L1_CoreSkeleton;
         int maxChars = args["maxChars"]?.GetValue<int>() ?? 6000;
         int maxEntries = args["maxEntries"]?.GetValue<int>() ?? 80;
+        bool? csvOnly = args["csvOnly"] is JsonValue csvVal && csvVal.TryGetValue<bool>(out bool csvFlag)
+            ? csvFlag
+            : null;
 
         using var store = new SqliteStore(dbPath);
-        var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries);
+        var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries, csvOnly);
         return new { ok = true, chunk };
     }
 
@@ -293,7 +296,8 @@ public sealed class McpServer
                     dbPath = new { type = "string", description = "Optional path to eratrans.db." },
                     tier = new { type = "string", description = "TranslationTier (L1_CoreSkeleton, L2_ReachableGameplay, L3_BulkContentAndKojo)." },
                     maxChars = new { type = "integer", description = "Maximum Japanese characters per chunk (default 6000)." },
-                    maxEntries = new { type = "integer", description = "Maximum unique entries per chunk (default 80)." }
+                    maxEntries = new { type = "integer", description = "Maximum unique entries per chunk (default 80)." },
+                    csvOnly = new { type = "boolean", description = "Optional filter: true for CSV glossary entries only, false for ERB script entries only, omit for both." }
                 }
             }
         },
