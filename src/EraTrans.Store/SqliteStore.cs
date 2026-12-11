@@ -417,5 +417,32 @@ public sealed class SqliteStore : IDisposable
         );
     }
 
+    public IReadOnlyList<WriteBackOccurrence> GetWriteBackOccurrences()
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT o.rel_file, o.line_no, o.span_start, o.span_end, t.original, t.translation
+            FROM occurrences o
+            JOIN texts t ON t.text_hash = o.text_hash
+            WHERE t.stage >= 1 AND t.translation != ''
+            ORDER BY o.rel_file, o.line_no, o.span_start DESC;
+            """;
+
+        var list = new List<WriteBackOccurrence>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new WriteBackOccurrence(
+                RelFile: reader.GetString(0),
+                LineNo: reader.GetInt32(1),
+                SpanStart: reader.GetInt32(2),
+                SpanEnd: reader.GetInt32(3),
+                Original: reader.GetString(4),
+                Translation: reader.GetString(5)
+            ));
+        }
+        return list;
+    }
+
     public void Dispose() => _conn.Dispose();
 }

@@ -11,6 +11,7 @@ public static class Program
     private static readonly JsonSerializerOptions JsonOpts = new()
     {
         WriteIndented = true,
+        PropertyNameCaseInsensitive = true,
         Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
@@ -42,6 +43,7 @@ public static class Program
                     int.TryParse(GetArg("--max-entries"), out int me) ? me : 80),
                 "commit" => RunCommit(GetArg("--db") ?? "eratrans.db"),
                 "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
+                "apply" => RunApply(GetArg("--game"), GetArg("--db") ?? "eratrans.db", GetArg("--out")),
                 "mcp" => RunMcp(GetArg("--db") ?? "eratrans.db"),
                 _ => Fail($"Unknown command: {cmd}")
             };
@@ -107,6 +109,18 @@ public static class Program
         return 0;
     }
 
+    private static int RunApply(string? gameDir, string dbPath, string? outDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return Fail("Missing --game <dir>");
+        if (string.IsNullOrWhiteSpace(outDir)) return Fail("Missing --out <dir>");
+
+        using var store = new SqliteStore(dbPath);
+        var occurrences = store.GetWriteBackOccurrences();
+        var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, report }, JsonOpts));
+        return 0;
+    }
+
     private static int RunMcp(string dbPath)
     {
         var server = new McpServer(dbPath);
@@ -130,6 +144,7 @@ public static class Program
               next    --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
               commit  --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
               export  --db <path> --out <file>     Export non-destructive runtime overlay.json
+              apply   --game <dir> --db <path> --out <dir>  Write translations back to a copy of ERB/CSV
               mcp     [--db <path>]                Run stdio MCP Server for AI Agents
             """);
     }

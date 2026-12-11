@@ -126,3 +126,21 @@ public sealed record ProjectStatsReport(
     double CompletionPercent,
     IReadOnlyList<TierStats> Tiers
 );
+
+public sealed record WriteBackOccurrence(
+    string RelFile,
+    int LineNo,
+    int SpanStart,
+    int SpanEnd,
+    string Original,
+    string Translation
+);
+
+public sealed record WriteBackReport(
+    string OutDir,
+    int CopiedFiles,
+    int PatchedFiles,
+    int AppliedOccurrences,
+    int SkippedOccurrences,
+    IReadOnlyList<string> Warnings
+);

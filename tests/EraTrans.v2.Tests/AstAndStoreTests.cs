@@ -2,6 +2,8 @@ using System.Text;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using EraTrans.Core.Models;
+using EraTrans.Core.Overlay;
+using MinorShift.Emuera.GameView;
 using EraTrans.Emuera;
 using EraTrans.Host;
 using EraTrans.Store;
@@ -264,7 +266,7 @@ public sealed class AstAndStoreTests
 
             // 3. tools/list
             var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
-            Assert.Equal(5, listResp["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(6, listResp["result"]!["tools"]!.AsArray().Count);
 
             // 4. eratrans_init
             string callInit = JsonSerializer.Serialize(new
@@ -339,6 +341,105 @@ public sealed class AstAndStoreTests
         finally
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void I18nOverlay_And_OverlayConsoleOutput_TranslatesStaticAndInterpolatedText()
+    {
+        string json = """
+            {
+              "schemaVersion": 2,
+              "format": "eratrans-runtime-overlay",
+              "entryCount": 2,
+              "globalStrings": {
+                "h1": { "o": "ニューゲーム", "t": "新游戏" },
+                "h2": { "o": "%CALLNAME:MASTER%の体力:{BASE:0}", "t": "%CALLNAME:MASTER%的体力:{BASE:0}" }
+              }
+            }
+            """;
+
+        var overlay = I18nOverlay.LoadFromJson(json);
+        Assert.Equal("新游戏", overlay.Translate("ニューゲーム"));
+        Assert.Equal("主角的体力:1200", overlay.Translate("主角の体力:1200"));
+        Assert.Equal("未翻译原文", overlay.Translate("未翻译原文"));
+
+        var inner = new HeadlessConsole();
+        var decorated = new OverlayConsoleOutput(inner, overlay.Translate);
+        // Ensure decorated console intercepts without throwing in headless mode
+        decorated.Print("ニューゲーム");
+        decorated.PrintButton("ニューゲーム", 1);
+        decorated.PrintHtml("<b>ニューゲーム</b>", false);
+    }
+
+    [Fact]
+    public void SourceWriteBack_AppliesExactSpansNonDestructively_AndRefusesInPlaceOverwrite()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_wb_src_{Guid.NewGuid():N}");
+        string outDir = Path.Combine(Path.GetTempPath(), $"era_wb_out_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(erbDir, "NEWGAME.ERB"), """
+            @EVENTFIRST
+            PRINTFORML %CALLNAME:MASTER%の冒険が始まる
+            PRINTBUTTON "選択肢Ａ", 1
+            """);
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,体力,\n");
+        string dbPath = Path.Combine(root, "eratrans.db");
+
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            var chunk = store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton)!;
+            var commits = new List<AgentCommitItem>();
+            foreach (var item in chunk.Items)
+            {
+                if (item.Original.Contains("冒険"))
+                    commits.Add(new AgentCommitItem(item.Hash, "%CALLNAME:MASTER%的冒险开始了"));
+                else if (item.Original == "選択肢Ａ")
+                    commits.Add(new AgentCommitItem(item.Hash, "选项A"));
+                else if (item.Original == "体力")
+                    commits.Add(new AgentCommitItem(item.Hash, "体力值"));
+            }
+
+            var commitReport = store.CommitTranslations(commits, strict: true);
+            Assert.Equal(3, commitReport.AcceptedCount);
+
+            var wb = new SourceWriteBack();
+            var occs = store.GetWriteBackOccurrences();
+
+            Assert.Throws<InvalidOperationException>(() => wb.ApplyToDirectory(root, root, occs));
+
+            var report = wb.ApplyToDirectory(root, outDir, occs);
+            Assert.Equal(2, report.PatchedFiles);
+            Assert.Equal(3, report.AppliedOccurrences);
+            Assert.Equal(0, report.SkippedOccurrences);
+
+            // Original source remains untouched
+            string origErb = File.ReadAllText(Path.Combine(erbDir, "NEWGAME.ERB"));
+            Assert.Contains("冒険が始まる", origErb);
+
+            // Patched copy has Chinese translations and remains valid ERB/CSV
+            string patchedErb = File.ReadAllText(Path.Combine(outDir, "ERB", "SYSTEM", "NEWGAME.ERB"));
+            string patchedCsv = File.ReadAllText(Path.Combine(outDir, "CSV", "Abl.csv"));
+            Assert.Contains("%CALLNAME:MASTER%的冒险开始了", patchedErb);
+            Assert.Contains("PRINTBUTTON \"选项A\", 1", patchedErb);
+            Assert.Contains("0,体力值,", patchedCsv);
+
+            // Re-extracting patched directory succeeds cleanly
+            var reparsed = new AstExtractor().ExtractFromGame(outDir);
+            Assert.Contains(reparsed.Items, i => i.Original == "选项A");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            if (Directory.Exists(outDir)) Directory.Delete(outDir, recursive: true);
         }
     }
 }

@@ -111,6 +111,7 @@ public sealed class McpServer
                 "eratrans_next" => CallNext(args),
                 "eratrans_commit" => CallCommit(args),
                 "eratrans_export" => CallExport(args),
+                "eratrans_apply" => CallApply(args),
                 _ => throw new ArgumentException($"Unknown tool: {toolName}")
             };
 
@@ -200,6 +201,20 @@ public sealed class McpServer
         using var store = new SqliteStore(dbPath);
         int exported = store.ExportOverlayPack(outPath);
         return new { ok = true, dbPath, outPath, exported };
+    }
+
+    private object CallApply(JsonObject args)
+    {
+        string gameDir = args["gameDir"]?.GetValue<string>()
+            ?? throw new ArgumentException("Missing required argument: gameDir");
+        string outDir = args["outDir"]?.GetValue<string>()
+            ?? throw new ArgumentException("Missing required argument: outDir");
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+
+        using var store = new SqliteStore(dbPath);
+        var occurrences = store.GetWriteBackOccurrences();
+        var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences);
+        return new { ok = true, dbPath, report };
     }
 
     private static string MakeError(JsonNode? id, int code, string message) =>
@@ -297,6 +312,22 @@ public sealed class McpServer
                     dbPath = new { type = "string", description = "Optional path to eratrans.db." },
                     outPath = new { type = "string", description = "Output path for overlay.json." }
                 }
+            }
+        },
+        new
+        {
+            name = "eratrans_apply",
+            description = "Compatibility mode: non-destructively copy gameDir to outDir and write translated ERB/CSV entries back by exact AST spans (UTF-8 BOM).",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    gameDir = new { type = "string", description = "Source ERA game directory (never modified)." },
+                    outDir = new { type = "string", description = "Target output directory for the patched game copy." },
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." }
+                },
+                required = new[] { "gameDir", "outDir" }
             }
         }
     ];
