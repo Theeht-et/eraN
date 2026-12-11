@@ -266,7 +266,7 @@ public sealed class AstAndStoreTests
 
             // 3. tools/list
             var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
-            Assert.Equal(6, listResp["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(8, listResp["result"]!["tools"]!.AsArray().Count);
 
             // 4. eratrans_init
             string callInit = JsonSerializer.Serialize(new
@@ -440,6 +440,81 @@ public sealed class AstAndStoreTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             if (Directory.Exists(outDir)) Directory.Delete(outDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void Glossary_AutoSeedsFromCsv_SyncsOnCommit_AndInjectsHintsIntoNextChunk()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_glos_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        string csvDir = Path.Combine(root, "CSV");
+        string charaDir = Path.Combine(csvDir, "Chara");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(charaDir);
+
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,気力,\n");
+        File.WriteAllText(Path.Combine(csvDir, "Talent.csv"), "0,恋慕,\n");
+        File.WriteAllText(Path.Combine(charaDir, "Chara001.csv"), "番号,1\n名前,博麗霊夢\n呼び名,霊夢\n");
+        File.WriteAllText(Path.Combine(erbDir, "NEWGAME.ERB"), """
+            @EVENTFIRST
+            IF TALENT:恋慕 == 1
+                PRINTFORML 霊夢の気力が満ちた
+            ENDIF
+            """);
+
+        string dbPath = Path.Combine(root, "eratrans.db");
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            // 1. Auto-seeded from CSV (ABL, TALENT, CHARA)
+            var seeded = store.GetGlossaryEntries();
+            Assert.Contains(seeded, g => g.Table == "ABL" && g.Original == "気力");
+            Assert.Contains(seeded, g => g.Table == "TALENT" && g.Original == "恋慕");
+            Assert.Contains(seeded, g => g.Table == "CHARA" && g.Original == "霊夢");
+
+            // 2. Commit translation for "気力" -> automatically syncs to glossary
+            var l1 = store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton)!;
+            var ablItem = l1.Items.Single(i => i.Original == "気力");
+            var commitRep = store.CommitTranslations([new AgentCommitItem(ablItem.Hash, "精力")], strict: true);
+            Assert.Equal(1, commitRep.AcceptedCount);
+
+            // 3. Upsert verified glossary entry for "恋慕" and "霊夢" via McpServer
+            var server = new McpServer(dbPath);
+            string upsertCall = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 10,
+                method = "tools/call",
+                @params = new
+                {
+                    name = "eratrans_glossary_upsert",
+                    arguments = new
+                    {
+                        dbPath,
+                        entries = new[]
+                        {
+                            new { table = "TALENT", original = "恋慕", translation = "爱慕", verified = true },
+                            new { table = "CHARA", original = "霊夢", translation = "灵梦", verified = true }
+                        }
+                    }
+                }
+            });
+            var upsertResp = JsonNode.Parse(server.ProcessLine(upsertCall)!)!;
+            Assert.False(upsertResp["result"]!["isError"]!.GetValue<bool>());
+
+            // 4. Next ERB chunk should receive GlossaryHints from both Original and BranchPath
+            var nextChunk = store.GetNextWorkChunk(TranslationTier.L1_CoreSkeleton)!;
+            Assert.Contains(nextChunk.GlossaryHints, h => h.Table == "ABL" && h.Original == "気力" && h.Translation == "精力");
+            Assert.Contains(nextChunk.GlossaryHints, h => h.Table == "CHARA" && h.Original == "霊夢" && h.Translation == "灵梦");
+            Assert.Contains(nextChunk.GlossaryHints, h => h.Table == "TALENT" && h.Original == "恋慕" && h.Translation == "爱慕");
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
 }

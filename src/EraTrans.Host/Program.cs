@@ -44,6 +44,17 @@ public static class Program
                 "commit" => RunCommit(GetArg("--db") ?? "eratrans.db"),
                 "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
                 "apply" => RunApply(GetArg("--game"), GetArg("--db") ?? "eratrans.db", GetArg("--out")),
+                "glossary-list" => RunGlossaryList(
+                    GetArg("--db") ?? "eratrans.db",
+                    GetArg("--table"),
+                    args.Contains("--translated-only"),
+                    int.TryParse(GetArg("--limit"), out int lim) ? lim : 200),
+                "glossary-set" => RunGlossarySet(
+                    GetArg("--db") ?? "eratrans.db",
+                    GetArg("--table"),
+                    GetArg("--original"),
+                    GetArg("--translation"),
+                    args.Contains("--verified")),
                 "mcp" => RunMcp(GetArg("--db") ?? "eratrans.db"),
                 _ => Fail($"Unknown command: {cmd}")
             };
@@ -121,6 +132,33 @@ public static class Program
         return 0;
     }
 
+    private static int RunGlossaryList(string dbPath, string? table, bool onlyTranslated, int limit)
+    {
+        using var store = new SqliteStore(dbPath);
+        var entries = store.GetGlossaryEntries(table, onlyTranslated, limit);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, count = entries.Count, entries }, JsonOpts));
+        return 0;
+    }
+
+    private static int RunGlossarySet(string dbPath, string? table, string? original, string? translation, bool verified)
+    {
+        List<GlossaryEntry> entries;
+        if (!string.IsNullOrWhiteSpace(table) && !string.IsNullOrWhiteSpace(original) && translation != null)
+        {
+            entries = [new GlossaryEntry(table, original, translation, verified)];
+        }
+        else
+        {
+            string stdin = Console.In.ReadToEnd();
+            entries = JsonSerializer.Deserialize<List<GlossaryEntry>>(stdin, JsonOpts) ?? [];
+        }
+
+        using var store = new SqliteStore(dbPath);
+        int upserted = store.UpsertGlossaryEntries(entries);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, upserted }, JsonOpts));
+        return 0;
+    }
+
     private static int RunMcp(string dbPath)
     {
         var server = new McpServer(dbPath);
@@ -145,6 +183,8 @@ public static class Program
               commit  --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
               export  --db <path> --out <file>     Export non-destructive runtime overlay.json
               apply   --game <dir> --db <path> --out <dir>  Write translations back to a copy of ERB/CSV
+              glossary-list --db <path> [--table T] [--translated-only]  List glossary terms
+              glossary-set  --db <path> [--table T --original O --translation X]  Upsert glossary terms
               mcp     [--db <path>]                Run stdio MCP Server for AI Agents
             """);
     }

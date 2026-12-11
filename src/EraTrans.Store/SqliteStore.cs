@@ -169,7 +169,53 @@ public sealed class SqliteStore : IDisposable
             }
         }
 
+        using (var glosCmd = _conn.CreateCommand())
+        {
+            glosCmd.Transaction = tx;
+            glosCmd.CommandText = """
+                INSERT INTO glossary(table_name, original, translation, verified)
+                VALUES ($tbl, $orig, '', 0)
+                ON CONFLICT(table_name, original) DO NOTHING;
+                """;
+            var gTbl = glosCmd.Parameters.Add("$tbl", SqliteType.Text);
+            var gOrig = glosCmd.Parameters.Add("$orig", SqliteType.Text);
+
+            foreach (var item in bundle.Items)
+            {
+                if (item.Stage == TextStage.Ignored || item.CommandKind != "CSV" || string.IsNullOrWhiteSpace(item.CsvField))
+                    continue;
+                if (TryExtractGlossaryTable(item.CsvField, item.Original, out string tableName))
+                {
+                    gTbl.Value = tableName;
+                    gOrig.Value = item.Original;
+                    glosCmd.ExecuteNonQuery();
+                }
+            }
+        }
+
         tx.Commit();
+    }
+
+    private static bool TryExtractGlossaryTable(string csvField, string original, out string tableName)
+    {
+        tableName = string.Empty;
+        if (string.IsNullOrWhiteSpace(original) || original.Length > 24)
+            return false;
+
+        int colon = csvField.IndexOf(':');
+        string prefix = (colon >= 0 ? csvField[..colon] : csvField).ToUpperInvariant();
+        if (prefix == "GAMEBASE")
+            return false;
+
+        if (prefix == "CHARA")
+        {
+            if (!csvField.EndsWith(":NAME", StringComparison.OrdinalIgnoreCase) &&
+                !csvField.EndsWith(":CALLNAME", StringComparison.OrdinalIgnoreCase))
+                return false;
+        }
+
+        tableName = prefix;
+        return true;
     }
 
     public AgentWorkChunk? GetNextWorkChunk(TranslationTier tier, int maxChars = 6000, int maxEntries = 80)
@@ -218,6 +264,8 @@ public sealed class SqliteStore : IDisposable
 
         if (items.Count == 0) return null;
 
+        var hints = MatchGlossaryHints(items);
+
         return new AgentWorkChunk(
             ChunkId: $"{tier}_{Guid.NewGuid():N}"[..16],
             FuncName: firstFunc!,
@@ -226,7 +274,7 @@ public sealed class SqliteStore : IDisposable
             BlockLabel: firstBlock,
             EstimatedTokens: (int)(totalChars * 1.1),
             Items: items,
-            GlossaryHints: Array.Empty<GlossaryHint>()
+            GlossaryHints: hints
         );
     }
 
@@ -257,6 +305,17 @@ public sealed class SqliteStore : IDisposable
         cntCmd.Transaction = tx;
         cntCmd.CommandText = "SELECT COUNT(*) FROM occurrences WHERE text_hash = $h;";
         var pCntH = cntCmd.Parameters.Add("$h", SqliteType.Text);
+
+        using var syncGlosCmd = _conn.CreateCommand();
+        syncGlosCmd.Transaction = tx;
+        syncGlosCmd.CommandText = """
+            UPDATE glossary
+            SET translation = $tr
+            WHERE original = (SELECT original FROM texts WHERE text_hash = $h)
+              AND (translation = '' OR verified = 0);
+            """;
+        var sgTr = syncGlosCmd.Parameters.Add("$tr", SqliteType.Text);
+        var sgH = syncGlosCmd.Parameters.Add("$h", SqliteType.Text);
 
         string now = DateTime.UtcNow.ToString("O");
         foreach (var item in commits)
@@ -289,6 +348,13 @@ public sealed class SqliteStore : IDisposable
 
             pCntH.Value = item.Hash;
             propagated += Convert.ToInt32(cntCmd.ExecuteScalar());
+
+            if (item.Stage >= TextStage.Translated && !string.IsNullOrWhiteSpace(item.Translation))
+            {
+                sgTr.Value = item.Translation;
+                sgH.Value = item.Hash;
+                syncGlosCmd.ExecuteNonQuery();
+            }
         }
 
         tx.Commit();
@@ -442,6 +508,125 @@ public sealed class SqliteStore : IDisposable
             ));
         }
         return list;
+    }
+
+    public int UpsertGlossaryEntries(IEnumerable<GlossaryEntry> entries)
+    {
+        int count = 0;
+        using var tx = _conn.BeginTransaction();
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO glossary(table_name, original, translation, verified)
+            VALUES ($tbl, $orig, $tr, $ver)
+            ON CONFLICT(table_name, original) DO UPDATE SET
+                translation = excluded.translation,
+                verified = MAX(glossary.verified, excluded.verified);
+            """;
+        var pTbl = cmd.Parameters.Add("$tbl", SqliteType.Text);
+        var pOrig = cmd.Parameters.Add("$orig", SqliteType.Text);
+        var pTr = cmd.Parameters.Add("$tr", SqliteType.Text);
+        var pVer = cmd.Parameters.Add("$ver", SqliteType.Integer);
+
+        foreach (var e in entries)
+        {
+            if (string.IsNullOrWhiteSpace(e.Table) || string.IsNullOrWhiteSpace(e.Original))
+                continue;
+            pTbl.Value = e.Table.Trim().ToUpperInvariant();
+            pOrig.Value = e.Original.Trim();
+            pTr.Value = e.Translation.Trim();
+            pVer.Value = e.Verified ? 1 : 0;
+            cmd.ExecuteNonQuery();
+            count++;
+        }
+
+        tx.Commit();
+        return count;
+    }
+
+    public IReadOnlyList<GlossaryEntry> GetGlossaryEntries(string? tableFilter = null, bool onlyTranslated = false, int limit = 200)
+    {
+        using var cmd = _conn.CreateCommand();
+        var conditions = new List<string>();
+        if (!string.IsNullOrWhiteSpace(tableFilter))
+        {
+            conditions.Add("table_name = $tbl");
+            cmd.Parameters.AddWithValue("$tbl", tableFilter.Trim().ToUpperInvariant());
+        }
+        if (onlyTranslated)
+        {
+            conditions.Add("translation != ''");
+        }
+
+        string where = conditions.Count > 0 ? "WHERE " + string.Join(" AND ", conditions) : "";
+        cmd.CommandText = $"""
+            SELECT table_name, original, translation, verified
+            FROM glossary
+            {where}
+            ORDER BY verified DESC, table_name, LENGTH(original) DESC, original
+            LIMIT $limit;
+            """;
+        cmd.Parameters.AddWithValue("$limit", Math.Clamp(limit, 1, 2000));
+
+        var list = new List<GlossaryEntry>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            list.Add(new GlossaryEntry(
+                Table: reader.GetString(0),
+                Original: reader.GetString(1),
+                Translation: reader.GetString(2),
+                Verified: reader.GetInt32(3) != 0
+            ));
+        }
+        return list;
+    }
+
+    private IReadOnlyList<GlossaryHint> MatchGlossaryHints(IReadOnlyList<AgentWorkItem> items, int maxHints = 40)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT table_name, original, translation
+            FROM glossary
+            WHERE translation != ''
+            ORDER BY verified DESC, LENGTH(original) DESC, table_name;
+            """;
+
+        var corpus = new List<string>(items.Count * 2);
+        foreach (var item in items)
+        {
+            corpus.Add(item.Original);
+            if (item.BranchPath.Count > 0)
+                corpus.Add(string.Join(" ", item.BranchPath));
+        }
+
+        var hints = new List<GlossaryHint>();
+        var seen = new HashSet<(string, string)>();
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read() && hints.Count < maxHints)
+        {
+            string tbl = reader.GetString(0);
+            string orig = reader.GetString(1);
+            string tr = reader.GetString(2);
+
+            if (!seen.Add((tbl, orig)))
+                continue;
+
+            bool matched = false;
+            for (int i = 0; i < corpus.Count; i++)
+            {
+                if (corpus[i].Contains(orig, StringComparison.Ordinal))
+                {
+                    matched = true;
+                    break;
+                }
+            }
+
+            if (matched)
+                hints.Add(new GlossaryHint(tbl, orig, tr));
+        }
+
+        return hints;
     }
 
     public void Dispose() => _conn.Dispose();

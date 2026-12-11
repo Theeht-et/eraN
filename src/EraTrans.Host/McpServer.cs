@@ -112,6 +112,8 @@ public sealed class McpServer
                 "eratrans_commit" => CallCommit(args),
                 "eratrans_export" => CallExport(args),
                 "eratrans_apply" => CallApply(args),
+                "eratrans_glossary_list" => CallGlossaryList(args),
+                "eratrans_glossary_upsert" => CallGlossaryUpsert(args),
                 _ => throw new ArgumentException($"Unknown tool: {toolName}")
             };
 
@@ -215,6 +217,30 @@ public sealed class McpServer
         var occurrences = store.GetWriteBackOccurrences();
         var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences);
         return new { ok = true, dbPath, report };
+    }
+
+    private object CallGlossaryList(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        string? table = args["table"]?.GetValue<string>();
+        bool onlyTranslated = args["onlyTranslated"]?.GetValue<bool>() ?? false;
+        int limit = args["limit"]?.GetValue<int>() ?? 200;
+
+        using var store = new SqliteStore(dbPath);
+        var entries = store.GetGlossaryEntries(table, onlyTranslated, limit);
+        return new { ok = true, dbPath, count = entries.Count, entries };
+    }
+
+    private object CallGlossaryUpsert(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        var entriesNode = args["entries"]
+            ?? throw new ArgumentException("Missing required argument: entries");
+        var entries = JsonSerializer.Deserialize<List<GlossaryEntry>>(entriesNode.ToJsonString(), PrettyJson) ?? [];
+
+        using var store = new SqliteStore(dbPath);
+        int upserted = store.UpsertGlossaryEntries(entries);
+        return new { ok = true, dbPath, upserted };
     }
 
     private static string MakeError(JsonNode? id, int code, string message) =>
@@ -328,6 +354,52 @@ public sealed class McpServer
                     dbPath = new { type = "string", description = "Optional path to eratrans.db." }
                 },
                 required = new[] { "gameDir", "outDir" }
+            }
+        },
+        new
+        {
+            name = "eratrans_glossary_list",
+            description = "List extracted CSV & custom glossary terms from SQLite (optionally filtered by table or translated status).",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    table = new { type = "string", description = "Optional CSV table filter (e.g. ABL, TALENT, CHARA)." },
+                    onlyTranslated = new { type = "boolean", description = "Return only entries with non-empty translations." },
+                    limit = new { type = "integer", description = "Maximum entries to return (default 200)." }
+                }
+            }
+        },
+        new
+        {
+            name = "eratrans_glossary_upsert",
+            description = "Add or update glossary terminology entries [{table, original, translation, verified}] for consistent AI translation hints.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    entries = new
+                    {
+                        type = "array",
+                        items = new
+                        {
+                            type = "object",
+                            properties = new
+                            {
+                                table = new { type = "string" },
+                                original = new { type = "string" },
+                                translation = new { type = "string" },
+                                verified = new { type = "boolean" }
+                            },
+                            required = new[] { "table", "original", "translation" }
+                        }
+                    }
+                },
+                required = new[] { "entries" }
             }
         }
     ];

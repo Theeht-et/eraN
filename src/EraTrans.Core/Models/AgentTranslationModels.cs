@@ -83,6 +83,13 @@ public sealed record GlossaryHint(
     string Translation
 );
 
+public sealed record GlossaryEntry(
+    string Table,
+    string Original,
+    string Translation,
+    bool Verified = false
+);
+
 /// <summary>
 /// AI Agent 回填负载：仅需 hash 与 translation，写入即自动跨全库传播
 /// </summary>
