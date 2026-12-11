@@ -1,3 +1,4 @@
+using System.Text;
 using System.Text.Json;
 using EraTrans.Core.Models;
 using EraTrans.Emuera;
@@ -89,6 +90,35 @@ public sealed class AstAndStoreTests
             Assert.Equal(1, exportedCount);
             using var doc = JsonDocument.Parse(File.ReadAllText(overlayPath));
             Assert.Equal(2, doc.RootElement.GetProperty("schemaVersion").GetInt32());
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void ReadGameLines_SupportsUtf8WithoutBomAndShiftJis()
+    {
+        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
+        string root = Path.Combine(Path.GetTempPath(), $"era_enc_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "07_Shop");
+        Directory.CreateDirectory(erbDir);
+
+        try
+        {
+            // UTF-8 without BOM
+            File.WriteAllText(Path.Combine(erbDir, "Utf8NoBom.erb"),
+                "@SHOW_SHOP\nPRINTL ニューゲーム\n",
+                new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+
+            // Shift-JIS (CP932)
+            byte[] sjisBytes = Encoding.GetEncoding(932).GetBytes("@EVENTFIRST\nPRINTL はじめる\n");
+            File.WriteAllBytes(Path.Combine(erbDir, "ShiftJis.erb"), sjisBytes);
+
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            Assert.Contains(bundle.Items, i => i.Original == "ニューゲーム");
+            Assert.Contains(bundle.Items, i => i.Original == "はじめる");
         }
         finally
         {

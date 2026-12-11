@@ -298,12 +298,28 @@ public sealed partial class AstExtractor
             ?? direct;
     }
 
+    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
+
     private static string[] ReadGameLines(string path)
     {
         byte[] bytes = File.ReadAllBytes(path);
+        string content;
         if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-            return Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3).Split(["\r\n", "\n"], StringSplitOptions.None);
-        return Encoding.GetEncoding(932).GetString(bytes).Split(["\r\n", "\n"], StringSplitOptions.None);
+        {
+            content = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
+        }
+        else
+        {
+            try
+            {
+                content = StrictUtf8.GetString(bytes);
+            }
+            catch (DecoderFallbackException)
+            {
+                content = Encoding.GetEncoding(932).GetString(bytes);
+            }
+        }
+        return content.Split(["\r\n", "\n"], StringSplitOptions.None);
     }
 
     public static IReadOnlyList<string> BuildCollapsedBranchPath(IEnumerable<string> activeBranchStack) =>
