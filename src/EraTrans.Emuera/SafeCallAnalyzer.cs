@@ -9,7 +9,9 @@ public sealed record ExtractionDiagnostics(
     int SafeCallFuncCount,
     int SafeCallArgCount,
     int BlockedCallArgCount,
-    IReadOnlyList<UnresolvedCallStat> TopUnresolvedCalls
+    IReadOnlyList<UnresolvedCallStat> TopUnresolvedCalls,
+    int SafeReturnFuncCount = 0,
+    int SafeReturnTextCount = 0
 );
 
 public sealed record CallArgSpan(int ArgIndex, string Payload, int SpanStart, int SpanEnd);

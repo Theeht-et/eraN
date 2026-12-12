@@ -241,8 +241,11 @@ public sealed partial class AstExtractor
 
             var (safeCallMap, unsafeCallMap) = SafeCallAnalyzer.Analyze(
                 allLabels, GetRawLine, StandardPrintCodes, HtmlPrintCodes, PrintButtonCodes);
+            var safeReturnFuncs = SafeReturnAnalyzer.AnalyzeSafeDisplayReturnFunctions(
+                allLabels, GetRawLine, StandardPrintCodes, HtmlPrintCodes, PrintButtonCodes, DataSubLineCodes);
             int safeCallArgCount = 0;
             int blockedCallArgCount = 0;
+            int safeReturnTextCount = 0;
             var unresolvedCalls = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var label in allLabels)
@@ -290,6 +293,21 @@ public sealed partial class AstExtractor
                 TranslationTier ftier = ClassifyTier(rel, isReach);
                 int totalLines = funcMeta[fn].LineCount;
                 bool splitLarge = totalLines > 300;
+
+                Dictionary<int, List<ReturnTextSpan>>? safeReturnByLine = null;
+                if (safeReturnFuncs.Contains(fn))
+                {
+                    safeReturnByLine = new Dictionary<int, List<ReturnTextSpan>>();
+                    foreach (var (ln, sp) in SafeReturnAnalyzer.ExtractSafeFunctionReturns(label, GetRawLine))
+                    {
+                        if (!safeReturnByLine.TryGetValue(ln, out var list))
+                        {
+                            list = [];
+                            safeReturnByLine[ln] = list;
+                        }
+                        list.Add(sp);
+                    }
+                }
 
                 var branchStack = new Stack<string>();
                 string? currentBlock = null;
@@ -450,6 +468,28 @@ public sealed partial class AstExtractor
                         }
                     }
 
+                    else if (safeReturnByLine != null && safeReturnByLine.TryGetValue(instr.Position.Value.LineNo, out var retSpans))
+                    {
+                        foreach (var sp in retSpans)
+                        {
+                            if (!JapaneseCharRegex().IsMatch(sp.Payload) || IsNoiseOrAsciiArt(sp.Payload))
+                                continue;
+                            safeReturnTextCount++;
+                            AddErbItemIfTranslatable(
+                                outItems,
+                                sp.Payload,
+                                ftier,
+                                rel,
+                                fn,
+                                instr.Position.Value.LineNo,
+                                sp.SpanStart,
+                                sp.SpanEnd,
+                                sp.CommandKind,
+                                branchPath,
+                                splitLarge ? currentBlock : null);
+                        }
+                    }
+
                     cur = cur.NextLine;
                 }
             }
@@ -461,7 +501,9 @@ public sealed partial class AstExtractor
                     .OrderByDescending(kv => kv.Value)
                     .Take(10)
                     .Select(kv => new UnresolvedCallStat(kv.Key, kv.Value))
-                    .ToList());
+                    .ToList(),
+                SafeReturnFuncCount: safeReturnFuncs.Count,
+                SafeReturnTextCount: safeReturnTextCount);
         });
 
         diagnostics = localDiag;
