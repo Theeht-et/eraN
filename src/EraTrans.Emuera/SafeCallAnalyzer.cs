@@ -3,17 +3,6 @@ using MinorShift.Emuera.Runtime.Script.Statements;
 
 namespace EraTrans.Emuera;
 
-public sealed record UnresolvedCallStat(string FuncName, int Count);
-
-public sealed record ExtractionDiagnostics(
-    int SafeCallFuncCount,
-    int SafeCallArgCount,
-    int BlockedCallArgCount,
-    IReadOnlyList<UnresolvedCallStat> TopUnresolvedCalls,
-    int SafeReturnFuncCount = 0,
-    int SafeReturnTextCount = 0
-);
-
 public sealed record CallArgSpan(int ArgIndex, string Payload, int SpanStart, int SpanEnd);
 
 internal static partial class SafeCallAnalyzer
@@ -26,21 +15,7 @@ internal static partial class SafeCallAnalyzer
         @"\b(?:STRFIND|STRLENS|STRCOUNT|FINDELEMENT|GETNUM|VARSIZE|EXISTFILE)\s*\(",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex KeySinkFuncRegex = new(
-        @"\b(?:GETNUM|FINDELEMENT|CSVNAME|CSVCALLNAME|CSVABL|CSVTALENT|CSVBASE|CSVEXP|CSVMARK|CSVCSTR|DT_CREATE|DT_COLUMN_ADD|DT_CELL_GET|DT_CELL_GETS|DT_CELL_SET|DT_SELECT|MAP_CREATE|MAP_GET|MAP_HAS|MAP_SET|XML_DOCUMENT|XML_GET|XML_SET|THROW)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex ColonKeyVarRegex = new(
-        @"\b(?:ABL|EXP|TALENT|CFLAG|FLAG|TFLAG|BASE|MAXBASE|PALAM|JUEL|MARK|SOURCE|EQUIP|TEQUIP|STAIN|ITEM|STR|TSTR|CSTR|RELATION)\s*:",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex QuotedCompareRegex = new(
-        @"(?:==|!=)\s*""[^""]*""|""[^""]*""\s*(?:==|!=)|\b(?:GROUPMATCH|STRCOUNT)\s*\([^)]*""[^""]*""",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex SimpleAssignRegex = new(
-        @"^([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef:]+)\s*(?:'=|\+=|=)\s*(.+)$",
-        RegexOptions.Compiled);
 
     private static readonly Regex CallStmtRegex = new(
         @"^(?:TRYC?CALL(?:FORM)?F?|CALL(?:FORM)?F?)\s+([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)\s*(?:,\s*(.*)|\((.*)\))?$",
@@ -91,14 +66,14 @@ internal static partial class SafeCallAnalyzer
                 if (string.IsNullOrEmpty(raw)) continue;
 
                 // Track local string aliases (skip integer-returning functions)
-                var assignM = SimpleAssignRegex.Match(raw);
-                if (assignM.Success && !IntReturnFuncRegex.IsMatch(assignM.Groups[2].Value))
+                var assignM = EraSafetyRules.SimpleAssignRegex.Match(raw);
+                if (assignM.Success && !IntReturnFuncRegex.IsMatch(assignM.Groups["rhs"].Value))
                 {
-                    string lhs = assignM.Groups[1].Value.Trim();
-                    string rhs = assignM.Groups[2].Value;
+                    string lhs = assignM.Groups["lhs"].Value.Trim();
+                    string rhs = assignM.Groups["rhs"].Value;
                     foreach (var (varName, argIdx) in aliasToArg.ToList())
                     {
-                        if (ContainsIdentifier(rhs, varName))
+                        if (EraSafetyRules.ContainsIdentifier(rhs, varName))
                         {
                             aliasToArg[lhs] = argIdx;
                             break;
@@ -114,7 +89,7 @@ internal static partial class SafeCallAnalyzer
                     string checkText = isBtn ? raw.Split(',')[0] : raw;
                     foreach (var (varName, argIdx) in aliasToArg)
                     {
-                        if (ContainsIdentifier(checkText, varName))
+                        if (EraSafetyRules.ContainsIdentifier(checkText, varName))
                         {
                             AddSink(uiSink, fn, argIdx);
                         }
@@ -122,11 +97,11 @@ internal static partial class SafeCallAnalyzer
                 }
 
                 // Check KEY_SINK
-                if (KeySinkFuncRegex.IsMatch(raw) || ColonKeyVarRegex.IsMatch(raw) || QuotedCompareRegex.IsMatch(raw))
+                if (EraSafetyRules.KeySinkFuncRegex.IsMatch(raw) || EraSafetyRules.ColonKeyVarRegex.IsMatch(raw) || EraSafetyRules.QuotedCompareRegex.IsMatch(raw))
                 {
                     foreach (var (varName, argIdx) in aliasToArg)
                     {
-                        if (ContainsIdentifier(raw, varName))
+                        if (EraSafetyRules.ContainsIdentifier(raw, varName))
                         {
                             AddSink(keySink, fn, argIdx);
                         }
@@ -146,7 +121,7 @@ internal static partial class SafeCallAnalyzer
                         {
                             foreach (var (varName, callerArgIdx) in aliasToArg)
                             {
-                                if (ContainsIdentifier(args[idx], varName))
+                                if (EraSafetyRules.ContainsIdentifier(args[idx], varName))
                                 {
                                     callEdges.Add((fn, callee, callerArgIdx, idx));
                                 }
@@ -307,20 +282,6 @@ internal static partial class SafeCallAnalyzer
             }
         }
         return list;
-    }
-
-    private static bool ContainsIdentifier(string expr, string ident)
-    {
-        int idx = expr.IndexOf(ident, StringComparison.OrdinalIgnoreCase);
-        while (idx >= 0)
-        {
-            bool leftOk = idx == 0 || !(char.IsLetterOrDigit(expr[idx - 1]) || expr[idx - 1] == '_');
-            int end = idx + ident.Length;
-            bool rightOk = end == expr.Length || !(char.IsLetterOrDigit(expr[end]) || expr[end] == '_');
-            if (leftOk && rightOk) return true;
-            idx = expr.IndexOf(ident, idx + 1, StringComparison.OrdinalIgnoreCase);
-        }
-        return false;
     }
 
     private static bool AddSink(Dictionary<string, HashSet<int>> dict, string fn, int idx)
