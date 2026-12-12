@@ -64,7 +64,8 @@ public sealed partial class PrunedIrProtocol
 
     public PrunedIrPayload? BuildNextIr(SqliteStore store, TranslationTier tier, int maxChars, int maxEntries)
     {
-        var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries);
+        var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries, csvOnly: true)
+            ?? store.GetNextWorkChunk(tier, maxChars, maxEntries, csvOnly: false);
         if (chunk is null) return null;
 
         string legacyJson = JsonSerializer.Serialize(new { ok = true, chunk }, JsonOpts);
@@ -85,23 +86,49 @@ public sealed partial class PrunedIrProtocol
             sb.AppendLine($"[GLOSSARY] {string.Join(" | ", matchedTerms.Distinct().Take(20))}");
         }
 
-        sb.AppendLine($"[FUNC] @{chunk.FuncName} ({chunk.RelFile})");
-
         var idMap = new Dictionary<string, PrunedIrEntryMeta>();
         var seenInChunk = new Dictionary<string, string>(StringComparer.Ordinal);
         var prevBranch = Array.Empty<string>();
+        string? prevFile = null;
+        string? prevFunc = null;
         int nextId = 1;
         bool inConcat = false;
 
         for (int i = 0; i < chunk.Items.Count; i++)
         {
             var item = chunk.Items[i];
+            string itemFile = string.IsNullOrWhiteSpace(item.RelFile) ? chunk.RelFile : item.RelFile;
+            string itemFunc = string.IsNullOrWhiteSpace(item.FuncName) ? chunk.FuncName : item.FuncName;
+            bool locationChanged = !string.Equals(prevFile, itemFile, StringComparison.OrdinalIgnoreCase)
+                || !string.Equals(prevFunc, itemFunc, StringComparison.OrdinalIgnoreCase);
+
+            if (locationChanged)
+            {
+                if (inConcat)
+                {
+                    sb.AppendLine($"{Indent(prevBranch.Length)}[/CONCAT_GROUP]");
+                    inConcat = false;
+                }
+                if (prevBranch.Length > 0)
+                {
+                    EmitBranchDiff(sb, prevBranch, Array.Empty<string>());
+                    prevBranch = Array.Empty<string>();
+                }
+                if (prevFile is not null)
+                {
+                    sb.AppendLine();
+                }
+                sb.AppendLine($"[FUNC] @{itemFunc} ({itemFile})");
+                prevFile = itemFile;
+                prevFunc = itemFunc;
+            }
+
             var curBranch = item.BranchPath.ToArray();
 
             bool branchChanged = !prevBranch.SequenceEqual(curBranch);
             if (branchChanged && inConcat)
             {
-                sb.AppendLine("[/CONCAT_GROUP]");
+                sb.AppendLine($"{Indent(prevBranch.Length)}[/CONCAT_GROUP]");
                 inConcat = false;
             }
 
@@ -112,9 +139,17 @@ public sealed partial class PrunedIrProtocol
             }
 
             bool isInline = InlinePrintKinds.Contains(item.CommandKind);
-            bool nextIsInlineSameBranch = (i + 1 < chunk.Items.Count)
-                && InlinePrintKinds.Contains(chunk.Items[i + 1].CommandKind)
-                && curBranch.SequenceEqual(chunk.Items[i + 1].BranchPath);
+            bool nextIsInlineSameBranch = false;
+            if (i + 1 < chunk.Items.Count)
+            {
+                var nextItem = chunk.Items[i + 1];
+                string nextFile = string.IsNullOrWhiteSpace(nextItem.RelFile) ? chunk.RelFile : nextItem.RelFile;
+                string nextFunc = string.IsNullOrWhiteSpace(nextItem.FuncName) ? chunk.FuncName : nextItem.FuncName;
+                nextIsInlineSameBranch = InlinePrintKinds.Contains(nextItem.CommandKind)
+                    && curBranch.SequenceEqual(nextItem.BranchPath)
+                    && string.Equals(itemFile, nextFile, StringComparison.OrdinalIgnoreCase)
+                    && string.Equals(itemFunc, nextFunc, StringComparison.OrdinalIgnoreCase);
+            }
 
             if (!inConcat && isInline && nextIsInlineSameBranch)
             {
@@ -156,11 +191,26 @@ public sealed partial class PrunedIrProtocol
             ? Math.Round((1.0 - (double)irPrompt.Length / legacyJson.Length) * 100.0, 1)
             : 0.0;
 
+        var distinctFiles = chunk.Items
+            .Select(it => string.IsNullOrWhiteSpace(it.RelFile) ? chunk.RelFile : it.RelFile)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        var distinctFuncs = chunk.Items
+            .Select(it => string.IsNullOrWhiteSpace(it.FuncName) ? chunk.FuncName : it.FuncName)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+        string summaryRelFile = distinctFiles.Count > 1
+            ? $"{distinctFiles[0]} (+{distinctFiles.Count - 1} files)"
+            : (distinctFiles.FirstOrDefault() ?? chunk.RelFile);
+        string summaryFuncName = distinctFuncs.Count > 1
+            ? $"{distinctFuncs[0]} (+{distinctFuncs.Count - 1} funcs)"
+            : (distinctFuncs.FirstOrDefault() ?? chunk.FuncName);
+
         return new PrunedIrPayload(
             Ok: true,
             ChunkId: chunk.ChunkId,
-            FuncName: chunk.FuncName,
-            RelFile: chunk.RelFile,
+            FuncName: summaryFuncName,
+            RelFile: summaryRelFile,
             Tier: chunk.Tier,
             ItemCount: idMap.Count,
             LegacyJsonChars: legacyJson.Length,

@@ -74,7 +74,9 @@ public sealed record AgentWorkItem(
     string Original,
     IReadOnlyList<string> BranchPath,
     string? CsvField,
-    string CommandKind
+    string CommandKind,
+    string? RelFile = null,
+    string? FuncName = null
 );
 
 public sealed record GlossaryHint(
