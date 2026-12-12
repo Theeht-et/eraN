@@ -1,4 +1,4 @@
-﻿using MinorShift.Emuera.GameData.Variable;
+using MinorShift.Emuera.GameData.Variable;
 using MinorShift.Emuera.Runtime.Config;
 using MinorShift.Emuera.Runtime.Script.Data;
 using MinorShift.Emuera.Runtime.Script.Parser;
@@ -1978,6 +1978,7 @@ internal static partial class FunctionMethodCreator
 		bool resume;
 		public override long GetIntValue(ExpressionMediator exm, List<AExpression> arguments)
 		{
+			if (exm.Console.Window == null) return 0;
 			if (resume) exm.Console.Window.ResetTextBoxPos();
 			else exm.Console.Window.SetTextBoxPos(
 				(int)arguments[0].GetIntValue(exm),
@@ -6844,9 +6845,11 @@ internal static partial class FunctionMethodCreator
 			//if (exm.Console.SelectingButton != null)
 			//	return exm.Console.SelectingButton.ToString();
 			bool b = exm.Console.AlwaysRefresh;
-			Point point = exm.Console.Window.MainPicBox.PointToClient(Control.MousePosition);
+			var picBox = exm.Console.Window?.MainPicBox;
+			if (picBox == null) return "";
+			Point point = picBox.PointToClient(Control.MousePosition);
 			exm.Console.AlwaysRefresh = true;
-			if (exm.Console.Window.MainPicBox.ClientRectangle.Contains(point))
+			if (picBox.ClientRectangle.Contains(point))
 				exm.Console.MoveMouse(point);
 			exm.Console.AlwaysRefresh = b;
 			if (exm.Console.PointingSring != null)
@@ -7329,7 +7332,7 @@ internal static partial class FunctionMethodCreator
 		}
 		public override string GetStrValue(ExpressionMediator exm, List<AExpression> arguments)
 		{
-			return exm.Console.Window.TextBox.Text;
+			return exm.Console.Window?.TextBox?.Text ?? "";
 		}
 	}
 	private sealed class ChangeTextBoxMethod : FunctionMethod
@@ -7342,7 +7345,7 @@ internal static partial class FunctionMethodCreator
 		}
 		public override long GetIntValue(ExpressionMediator exm, List<AExpression> arguments)
 		{
-			exm.Console.Window.ChangeTextBox(arguments[0].GetStrValue(exm));
+			exm.Console.Window?.ChangeTextBox(arguments[0].GetStrValue(exm));
 			return 1;
 		}
 	}
@@ -7605,7 +7608,7 @@ internal static partial class FunctionMethodCreator
 		{
 			Int64 argument0 = arguments[0].GetIntValue(exm);
 			Int64 argument1 = arguments[1].GetIntValue(exm);
-			GlobalStatic.Console.Window.hotkeyState.HotkeyStateSet((nint)argument0, (nint)argument1);
+			GlobalStatic.Console.Window?.hotkeyState?.HotkeyStateSet((nint)argument0, (nint)argument1);
 			return 0;
 		}
 	}
@@ -7624,7 +7627,7 @@ internal static partial class FunctionMethodCreator
 		public override Int64 GetIntValue(ExpressionMediator exm, List<AExpression> arguments)
 		{
 			Int64 argument0 = arguments[0].GetIntValue(exm);
-			GlobalStatic.Console.Window.hotkeyState.HotkeyStateInit((nint)argument0);
+			GlobalStatic.Console.Window?.hotkeyState?.HotkeyStateInit((nint)argument0);
 			return 0;
 		}
 	}
