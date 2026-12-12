@@ -254,7 +254,6 @@ public sealed class SqliteStore : IDisposable
         string? firstFunc = null;
         string? firstFile = null;
         string? firstBlock = null;
-
         using var reader = cmd.ExecuteReader();
         while (reader.Read())
         {
@@ -262,11 +261,14 @@ public sealed class SqliteStore : IDisposable
             if (excludeHashes is not null && excludeHashes.Contains(hash)) continue;
 
             string orig = reader.GetString(1);
+            string relFile = reader.GetString(2);
+            string funcName = reader.GetString(3);
+            string commandKind = reader.GetString(6);
+
             if (items.Count >= maxEntries) break;
             if (items.Count > 0 && totalChars + orig.Length > maxChars) break;
-
-            firstFunc ??= reader.GetString(3);
-            firstFile ??= reader.GetString(2);
+            firstFunc ??= funcName;
+            firstFile ??= relFile;
             firstBlock ??= reader.IsDBNull(7) ? null : reader.GetString(7);
 
             var branch = JsonSerializer.Deserialize<string[]>(reader.GetString(4)) ?? [];
@@ -277,7 +279,9 @@ public sealed class SqliteStore : IDisposable
                 Original: orig,
                 BranchPath: branch,
                 CsvField: csvField,
-                CommandKind: reader.GetString(6)
+                CommandKind: commandKind,
+                RelFile: relFile,
+                FuncName: funcName
             ));
             totalChars += orig.Length;
         }
