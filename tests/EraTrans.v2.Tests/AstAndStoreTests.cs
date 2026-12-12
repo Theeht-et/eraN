@@ -11,6 +11,7 @@ using Xunit;
 
 namespace EraTrans.v2.Tests;
 
+[Collection("EmueraEngine")]
 public sealed class AstAndStoreTests
 {
     [Fact]
@@ -156,6 +157,7 @@ public sealed class AstAndStoreTests
         string csvDir = Path.Combine(root, "CSV");
         string charaDir = Path.Combine(csvDir, "Chara");
         Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
         Directory.CreateDirectory(charaDir);
 
         File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), """
@@ -286,7 +288,7 @@ public sealed class AstAndStoreTests
 
             // 3. tools/list
             var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
-            Assert.Equal(11, listResp["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(14, listResp["result"]!["tools"]!.AsArray().Count);
 
             // 4. eratrans_init
             string callInit = JsonSerializer.Serialize(new
