@@ -1,38 +1,21 @@
-using System.Text;
-using System.Text.RegularExpressions;
+using EraTrans.Core.Text;
 
 namespace EraTrans.Emuera;
 
 /// <summary>
-/// 对齐空格补偿器（参考 EraTrans WriteBack/AlignmentPaddingCompensator）：
-/// 在 Emuera 等宽字符网格下，按 East Asian 显示宽度（ASCII/半角片假名=1，全角/CJK=2）
+/// 对齐空格补偿器：
+/// 基于 EraDisplayWidth（CP932 / 框线 / 窄三角 / 进度条规则）与 EraFormParser（静态文本剥离），
 /// 补偿译文与原文在表格、按钮和分栏 UI 中的宽度差，防止界面错位。
 /// </summary>
-public static partial class AlignmentPaddingCompensator
+public static class AlignmentPaddingCompensator
 {
-    [GeneratedRegex(@"%[^%]+%|\{[^}]+\}|\\@[^@]+\\@")]
-    private static partial Regex PlaceholderRegex();
-
-    public static int GetDisplayWidth(string text)
-    {
-        if (string.IsNullOrEmpty(text)) return 0;
-        int width = 0;
-        foreach (Rune rune in text.EnumerateRunes())
-        {
-            int cp = rune.Value;
-            if (cp <= 0x7F || (cp >= 0xFF61 && cp <= 0xFF9F))
-                width += 1;
-            else
-                width += 2;
-        }
-        return width;
-    }
+    public static int GetDisplayWidth(string text) => EraDisplayWidth.GetWidth(text);
 
     public static int GetStaticDisplayWidth(string text)
     {
         if (string.IsNullOrEmpty(text)) return 0;
-        string stripped = PlaceholderRegex().Replace(text, string.Empty);
-        return GetDisplayWidth(stripped);
+        string stripped = EraFormParser.ExtractStaticText(text);
+        return EraDisplayWidth.GetWidth(stripped);
     }
 
     public static (string AdjustedTranslation, int ConsumedFollowingSpaces) CompensateSpan(
