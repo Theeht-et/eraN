@@ -93,10 +93,17 @@ public sealed partial class AstExtractor
         var outItems = new List<ExtractedItem>();
         ExtractionDiagnostics? lastDiagnostics = null;
 
+        var csvItems = new List<ExtractedItem>();
+        if (Directory.Exists(csvRoot))
+        {
+            CsvExtractor.ExtractCsvEntries(gameDirectory, csvRoot, csvItems);
+        }
+        var csvIdentifierTables = SafeCallAnalyzer.BuildCoreCsvIdentifierTables(csvItems);
+
         bool astSucceeded = false;
         if (Directory.Exists(erbRoot) && Directory.Exists(csvRoot))
         {
-            astSucceeded = TryExtractWithEmueraAst(gameDirectory, erbRoot, outFuncs, outItems, out lastDiagnostics);
+            astSucceeded = TryExtractWithEmueraAst(gameDirectory, erbRoot, csvIdentifierTables, outFuncs, outItems, out lastDiagnostics);
         }
 
         if (!astSucceeded && Directory.Exists(erbRoot))
@@ -104,10 +111,7 @@ public sealed partial class AstExtractor
             ExtractErbWithRegexFallback(gameDirectory, erbRoot, outFuncs, outItems);
         }
 
-        if (Directory.Exists(csvRoot))
-        {
-            CsvExtractor.ExtractCsvEntries(gameDirectory, csvRoot, outItems);
-        }
+        outItems.AddRange(csvItems);
 
         return new ExtractionBundle(outFuncs, outItems, lastDiagnostics);
     }
@@ -115,6 +119,7 @@ public sealed partial class AstExtractor
     private bool TryExtractWithEmueraAst(
         string gameDirectory,
         string erbRoot,
+        IReadOnlyDictionary<string, HashSet<string>> csvIdentifierTables,
         List<ExtractedFunction> outFuncs,
         List<ExtractedItem> outItems,
         out ExtractionDiagnostics? diagnostics)
@@ -191,7 +196,7 @@ public sealed partial class AstExtractor
             var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             var dynamicCallPrefixes = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
 
-            var (safeCallMap, unsafeCallMap) = SafeCallAnalyzer.Analyze(
+            var (safeCallMap, unsafeCallMap, formalParamNames) = SafeCallAnalyzer.Analyze(
                 allLabels, GetRawLine, StandardPrintCodes, HtmlPrintCodes, PrintButtonCodes);
             var safeReturnFuncs = SafeReturnAnalyzer.AnalyzeSafeDisplayReturnFunctions(
                 allLabels, GetRawLine, StandardPrintCodes, HtmlPrintCodes, PrintButtonCodes, DataSubLineCodes);
@@ -397,6 +402,11 @@ public sealed partial class AstExtractor
                                     continue;
                                 if (safeCallMap.TryGetValue(callee, out var safeIdx) && safeIdx.Contains(a.ArgIndex))
                                 {
+                                    if (SafeCallAnalyzer.IsProtectedCsvCallArgument(callee, a, argSpans, csvIdentifierTables, formalParamNames))
+                                    {
+                                        blockedCallArgCount++;
+                                        continue;
+                                    }
                                     safeCallArgCount++;
                                     AddErbItemIfTranslatable(
                                         outItems,

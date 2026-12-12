@@ -796,4 +796,107 @@ public sealed class AstAndStoreTests
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
+
+    [Fact]
+    public void SafeCallAnalyzer_BlocksStrformAndMultiArgEvaluateChain_WhileAllowingPureDisplayElement()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_safecall_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(csvDir, "Mark.csv"), "0,快楽刻印\n");
+        File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), "0,欲望\n");
+        File.WriteAllText(Path.Combine(csvDir, "Palam.csv"), "0,崩壊\n");
+
+        File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+            @SHOW_SHOP
+            CALL DISPLAY_FALLEN_PARTS(0, "MARK", "快楽刻印", 3)
+            CALL COM_ORDER_CALC_VALUE_BY_MARK(0, "快楽刻印", 2)
+            CALL COM_ORDER_ELEMENT(0, "欲望", ABL:0:欲望 * 4)
+            CALL COLOR_PRINT_S("崩壊", 0xF03333)
+
+            @DISPLAY_FALLEN_PARTS(targetChara, ruleType = "", ruleName = "", minRuleValue = 0)
+            #DIM targetChara
+            #DIMS ruleType
+            #DIMS ruleName
+            #DIM minRuleValue
+            #DIMS ruleText
+            #DIMS displayText
+            ruleText = %ruleType%:%TOSTR(targetChara)%:%ruleName%
+            displayText = %ruleName%
+            CALL DISPLAY_FALLEN_PARTS_CORE(displayText, ruleText, targetChara)
+
+            @DISPLAY_FALLEN_PARTS_CORE(displayText, ruleText, targetChara)
+            #DIMS displayText
+            #DIMS ruleText
+            #DIM targetChara
+            #DIM calcResult
+            calcResult = EVALUATE(ruleText, targetChara)
+            PRINTFORML %displayText%:{calcResult}
+
+            @EVALUATE(evalString, targetChara)
+            #FUNCTION
+            #DIMS evalString
+            #DIM targetChara
+            RETURNF TOINT(STRFORM("{" + evalString + "}"))
+
+            @COM_ORDER_CALC_VALUE_BY_MARK(comValue, markKey, mult)
+            #DIM REF comValue
+            #DIMS markKey
+            #DIM mult
+            PRINTFORML %markKey%
+
+            @COM_ORDER_ELEMENT(chara, labelText, val)
+            #DIM chara
+            #DIMS labelText
+            #DIM val
+            PRINTFORML %labelText%({val})
+
+            @COLOR_PRINT_S(text, col)
+            #DIMS text
+            #DIM col
+            PRINTFORML %text%
+            """);
+
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            var safeCallArgs = bundle.Items.Where(i => i.CommandKind == "SAFE_CALL_ARG").Select(i => i.Original).ToList();
+
+            Assert.DoesNotContain("快楽刻印", safeCallArgs);
+            Assert.Contains("欲望", safeCallArgs);
+            Assert.Contains("崩壊", safeCallArgs);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void AlignmentPaddingCompensator_PadsNarrowerAndTrimsWiderColumns_PreservingDialogue()
+    {
+        string btnLine = "PRINTBUTTON \"体力強化　　\", 1";
+        var (narrowAdj, narrowConsumed) = AlignmentPaddingCompensator.CompensateSpan(
+            btnLine, 13, 19, "体力強化　　", "强化");
+        Assert.Equal("强化        ", narrowAdj);
+        Assert.Equal(0, narrowConsumed);
+        Assert.Equal(
+            AlignmentPaddingCompensator.GetDisplayWidth("体力強化　　"),
+            AlignmentPaddingCompensator.GetDisplayWidth(narrowAdj));
+
+        string colLine = "PRINTFORML 体力強化    [11] 気力";
+        var (wideAdj, wideConsumed) = AlignmentPaddingCompensator.CompensateSpan(
+            colLine, 11, 15, "体力強化", "强化体力上限");
+        Assert.Equal("强化体力上限", wideAdj);
+        Assert.Equal(3, wideConsumed);
+
+        string dlgLine = "PRINTFORML 「おはようございます」";
+        var (dlgAdj, dlgConsumed) = AlignmentPaddingCompensator.CompensateSpan(
+            dlgLine, 11, 22, "「おはようございます」", "「早上好」");
+        Assert.Equal("「早上好」", dlgAdj);
+        Assert.Equal(0, dlgConsumed);
+    }
 }

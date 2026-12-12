@@ -147,7 +147,8 @@ public sealed record WriteBackOccurrence(
 
 public sealed record WriteBackOptions(
     bool PreserveCsvIdentifiers = true,
-    bool InjectDisplayNames = true
+    bool InjectDisplayNames = true,
+    bool CompensateAlignmentPadding = true
 );
 
 public sealed record WriteBackReport(

@@ -106,7 +106,17 @@ public sealed class SourceWriteBack
                         continue;
                     }
 
-                    line = string.Concat(line.AsSpan(0, occ.SpanStart), occ.Translation, line.AsSpan(occ.SpanEnd));
+                    string finalTranslation = occ.Translation;
+                    int endPos = occ.SpanEnd;
+                    if (options.CompensateAlignmentPadding && !fileGroup.Key.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+                    {
+                        var (adjusted, consumedAfter) = AlignmentPaddingCompensator.CompensateSpan(
+                            line, occ.SpanStart, occ.SpanEnd, occ.Original, occ.Translation);
+                        finalTranslation = adjusted;
+                        endPos += consumedAfter;
+                    }
+
+                    line = string.Concat(line.AsSpan(0, occ.SpanStart), finalTranslation, line.AsSpan(endPos));
                     applied++;
                     fileModified = true;
                 }
