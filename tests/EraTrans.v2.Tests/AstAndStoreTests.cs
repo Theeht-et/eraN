@@ -286,7 +286,7 @@ public sealed class AstAndStoreTests
 
             // 3. tools/list
             var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
-            Assert.Equal(8, listResp["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(9, listResp["result"]!["tools"]!.AsArray().Count);
 
             // 4. eratrans_init
             string callInit = JsonSerializer.Serialize(new
@@ -577,6 +577,105 @@ public sealed class AstAndStoreTests
 
             string patched = File.ReadAllText(Path.Combine(outDir, "ERB", "SYSTEM", "NEWGAME.ERB"));
             Assert.Contains("""PRINTBUTTON @"%"1.　减少一人　　",30,LEFT%%"(两人开始)",40,RIGHT%", 1""", patched);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+            if (Directory.Exists(outDir)) Directory.Delete(outDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void DisplayNameTranslationInjector_WrapsOnlySafeDisplayTokens()
+    {
+        string src = string.Join("\n",
+        [
+            "; %TALENTNAME:0% comment",
+            "PRINTFORML 素質: %TALENTNAME:0, 12, LEFT%",
+            "PRINTBUTTON @\"%ABLNAME:LOCAL%\", 10",
+            "PRINT そのまま%TALENTNAME:0%",
+            "LOCALS = %TALENTNAME:0%",
+            "IF TALENTNAME:0 == \"処女\"",
+            "SELECTCASE %EXPNAME:0%",
+            "PRINTFORML 複合: %TALENTNAME:0 + ABLNAME:0%"
+        ]);
+
+        string rewritten = DisplayNameTranslationInjector.RewriteContent(src, out int count);
+        Assert.Equal(2, count);
+        Assert.Contains("PRINTFORML 素質: %ERATRANS_TR_NAME(TALENTNAME:0), 12, LEFT%", rewritten);
+        Assert.Contains("PRINTBUTTON @\"%ERATRANS_TR_NAME(ABLNAME:LOCAL)%\", 10", rewritten);
+        Assert.Contains("PRINT そのまま%TALENTNAME:0%", rewritten);
+        Assert.Contains("LOCALS = %TALENTNAME:0%", rewritten);
+        Assert.Contains("IF TALENTNAME:0 == \"処女\"", rewritten);
+        Assert.Contains("SELECTCASE %EXPNAME:0%", rewritten);
+        Assert.Contains("PRINTFORML 複合: %TALENTNAME:0 + ABLNAME:0%", rewritten);
+
+        // Idempotent second pass
+        string again = DisplayNameTranslationInjector.RewriteContent(rewritten, out int count2);
+        Assert.Equal(0, count2);
+        Assert.Equal(rewritten, again);
+    }
+
+    [Fact]
+    public void SourceWriteBack_PreserveCsvAndInjectDisplayNames_PassesEmueraVerifier()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"eratrans_v2_safe_{Guid.NewGuid():N}");
+        string outDir = Path.Combine(Path.GetTempPath(), $"eratrans_v2_safe_out_{Guid.NewGuid():N}");
+        string dbPath = Path.Combine(root, "test.db");
+
+        try
+        {
+            string csvDir = Path.Combine(root, "CSV");
+            string erbDir = Path.Combine(root, "ERB");
+            Directory.CreateDirectory(csvDir);
+            Directory.CreateDirectory(erbDir);
+
+            File.WriteAllText(Path.Combine(csvDir, "GameBase.csv"), "タイトル,テストゲーム\n");
+            File.WriteAllText(Path.Combine(csvDir, "Talent.csv"), "0,処女\n");
+            File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+                @SYSTEM_TITLE
+                PRINTFORML タイトル：%TALENTNAME:0%
+                IF TALENT:処女
+                    PRINTL 処女です
+                ENDIF
+                """);
+
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            var commits = new List<AgentCommitItem>();
+            foreach (var entry in bundle.Items.GroupBy(i => i.TextHash).Select(g => g.First()))
+            {
+                if (entry.Original == "テストゲーム") commits.Add(new AgentCommitItem(entry.TextHash, "测试游戏"));
+                else if (entry.Original == "処女") commits.Add(new AgentCommitItem(entry.TextHash, "处女"));
+                else if (entry.Original == "タイトル：%TALENTNAME:0%") commits.Add(new AgentCommitItem(entry.TextHash, "标题：%TALENTNAME:0%"));
+                else if (entry.Original == "処女です") commits.Add(new AgentCommitItem(entry.TextHash, "是处女"));
+            }
+            var commitReport = store.CommitTranslations(commits, strict: true);
+            Assert.Equal(0, commitReport.RejectedCount);
+
+            var wbReport = new SourceWriteBack().ApplyToDirectory(
+                root,
+                outDir,
+                store.GetWriteBackOccurrences(),
+                new WriteBackOptions(PreserveCsvIdentifiers: true, InjectDisplayNames: true),
+                store.GetGlossaryEntries(onlyTranslated: true));
+
+            Assert.Equal(0, wbReport.SkippedOccurrences);
+            Assert.NotNull(wbReport.DisplayNameInjection);
+            Assert.Equal(1, wbReport.DisplayNameInjection!.WrappedTokenCount);
+            Assert.True(File.Exists(Path.Combine(outDir, "ERB", DisplayNameTranslationInjector.HelperFileName)));
+
+            // Talent.csv remains Japanese so TALENT:処女 never breaks, while GameBase.csv is localized
+            Assert.Contains("0,処女", File.ReadAllText(Path.Combine(outDir, "CSV", "Talent.csv")));
+            Assert.Contains("タイトル,测试游戏", File.ReadAllText(Path.Combine(outDir, "CSV", "GameBase.csv")));
+            Assert.Contains("%ERATRANS_TR_NAME(TALENTNAME:0)%", File.ReadAllText(Path.Combine(outDir, "ERB", "MAIN.ERB")));
+
+            var verifyReport = new EmueraVerifier().Verify(outDir);
+            Assert.True(verifyReport.Success);
+            Assert.Equal(0, verifyReport.Level2Count);
+            Assert.Equal(0, verifyReport.Level3Count);
         }
         finally
         {

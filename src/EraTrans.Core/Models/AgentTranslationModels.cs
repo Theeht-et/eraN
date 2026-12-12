@@ -143,11 +143,41 @@ public sealed record WriteBackOccurrence(
     string Translation
 );
 
+public sealed record WriteBackOptions(
+    bool PreserveCsvIdentifiers = true,
+    bool InjectDisplayNames = true
+);
+
 public sealed record WriteBackReport(
     string OutDir,
     int CopiedFiles,
     int PatchedFiles,
     int AppliedOccurrences,
     int SkippedOccurrences,
-    IReadOnlyList<string> Warnings
+    IReadOnlyList<string> Warnings,
+    DisplayNameInjectionReport? DisplayNameInjection = null
+);
+
+public sealed record DisplayNameInjectionReport(
+    int MappedTermCount,
+    int ModifiedFileCount,
+    int WrappedTokenCount,
+    string? HelperFilePath
+);
+
+public sealed record EmueraDiagnosticItem(
+    int Level,
+    string? File,
+    int Line,
+    string Message
+);
+
+public sealed record EmueraVerifyReport(
+    bool Success,
+    int FileCount,
+    long ElapsedMs,
+    int Level1Count,
+    int Level2Count,
+    int Level3Count,
+    IReadOnlyList<EmueraDiagnosticItem> SampleDiagnostics
 );

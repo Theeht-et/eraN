@@ -6,6 +6,7 @@ namespace EraTrans.Emuera;
 /// <summary>
 /// 源码写回兼容模式：非破坏性地将原始游戏复制到独立输出目录，并依据 AST 精确行号与字符跨度
 /// 将已译词条写回 .erb/.csv 文件（UTF-8 with BOM），供原版 Emuera 或手机端模拟器直接运行。
+/// 默认保留 CSV 变量标识符表原名，并通过 DisplayNameTranslationInjector 在显示层安全注入术语翻译。
 /// </summary>
 public sealed class SourceWriteBack
 {
@@ -18,6 +19,19 @@ public sealed class SourceWriteBack
         string gameDir,
         string outDir,
         IReadOnlyList<WriteBackOccurrence> occurrences)
+        => ApplyToDirectory(
+            gameDir,
+            outDir,
+            occurrences,
+            new WriteBackOptions(PreserveCsvIdentifiers: false, InjectDisplayNames: false),
+            glossaryEntries: null);
+
+    public WriteBackReport ApplyToDirectory(
+        string gameDir,
+        string outDir,
+        IReadOnlyList<WriteBackOccurrence> occurrences,
+        WriteBackOptions options,
+        IReadOnlyList<GlossaryEntry>? glossaryEntries = null)
     {
         if (string.IsNullOrWhiteSpace(gameDir) || !Directory.Exists(gameDir))
             throw new DirectoryNotFoundException($"Game directory not found: {gameDir}");
@@ -38,7 +52,11 @@ public sealed class SourceWriteBack
         int applied = 0;
         int skipped = 0;
 
-        var byFile = occurrences
+        var filteredOccurrences = options.PreserveCsvIdentifiers
+            ? occurrences.Where(o => !IsCsvIdentifierFile(o.RelFile))
+            : occurrences;
+
+        var byFile = filteredOccurrences
             .GroupBy(o => NormalizeRelPath(o.RelFile), StringComparer.OrdinalIgnoreCase);
 
         var utf8Bom = new UTF8Encoding(encoderShouldEmitUTF8Identifier: true);
@@ -103,14 +121,34 @@ public sealed class SourceWriteBack
             }
         }
 
+        DisplayNameInjectionReport? injectionReport = null;
+        if (options.InjectDisplayNames && glossaryEntries is { Count: > 0 })
+        {
+            injectionReport = new DisplayNameTranslationInjector().ApplyToGameCopy(dstFull, glossaryEntries);
+        }
+
         return new WriteBackReport(
             OutDir: dstFull,
             CopiedFiles: copiedFiles,
             PatchedFiles: patchedFiles,
             AppliedOccurrences: applied,
             SkippedOccurrences: skipped,
-            Warnings: warnings
+            Warnings: warnings,
+            DisplayNameInjection: injectionReport
         );
+    }
+
+    /// <summary>
+    /// 除 GameBase.csv（标题/作者等纯展示元数据）外，其余 CSV 文件均可能作为 Emuera 变量标识符被 ERB/Chara 引用。
+    /// </summary>
+    private static bool IsCsvIdentifierFile(string relFile)
+    {
+        string norm = NormalizeRelPath(relFile);
+        if (!norm.EndsWith(".csv", StringComparison.OrdinalIgnoreCase))
+            return false;
+
+        string fileName = Path.GetFileName(norm);
+        return !string.Equals(fileName, "GameBase.csv", StringComparison.OrdinalIgnoreCase);
     }
 
     private static int CopyDirectory(string srcDir, string dstDir)

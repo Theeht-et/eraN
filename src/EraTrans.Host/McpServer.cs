@@ -112,6 +112,7 @@ public sealed class McpServer
                 "eratrans_commit" => CallCommit(args),
                 "eratrans_export" => CallExport(args),
                 "eratrans_apply" => CallApply(args),
+                "eratrans_verify" => CallVerify(args),
                 "eratrans_glossary_list" => CallGlossaryList(args),
                 "eratrans_glossary_upsert" => CallGlossaryUpsert(args),
                 _ => throw new ArgumentException($"Unknown tool: {toolName}")
@@ -215,11 +216,36 @@ public sealed class McpServer
         string outDir = args["outDir"]?.GetValue<string>()
             ?? throw new ArgumentException("Missing required argument: outDir");
         string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        bool preserveCsvIds = args["preserveCsvIdentifiers"]?.GetValue<bool>() ?? true;
+        bool injectDisplayNames = args["injectDisplayNames"]?.GetValue<bool>() ?? true;
+        bool verify = args["verify"]?.GetValue<bool>() ?? false;
 
         using var store = new SqliteStore(dbPath);
         var occurrences = store.GetWriteBackOccurrences();
-        var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences);
-        return new { ok = true, dbPath, report };
+        var glossary = injectDisplayNames
+            ? store.GetGlossaryEntries(tableFilter: null, onlyTranslated: true, limit: 20000)
+            : null;
+        var report = new SourceWriteBack().ApplyToDirectory(
+            gameDir,
+            outDir,
+            occurrences,
+            new WriteBackOptions(preserveCsvIds, injectDisplayNames),
+            glossary);
+        EmueraVerifyReport? verifyReport = verify ? new EmueraVerifier().Verify(outDir) : null;
+        return new { ok = true, dbPath, report, verifyReport };
+    }
+
+    private object CallVerify(JsonObject args)
+    {
+        string gameDir = args["gameDir"]?.GetValue<string>()
+            ?? throw new ArgumentException("Missing required argument: gameDir");
+        string? baselineDir = args["baselineDir"]?.GetValue<string>();
+        var verifier = new EmueraVerifier();
+        var report = verifier.Verify(gameDir);
+        EmueraVerifyReport? baseline = !string.IsNullOrWhiteSpace(baselineDir) ? verifier.Verify(baselineDir) : null;
+        int? newLevel2 = baseline != null ? report.Level2Count - baseline.Level2Count : null;
+        int? newLevel3 = baseline != null ? report.Level3Count - baseline.Level3Count : null;
+        return new { ok = report.Success, report, baseline, newLevel2, newLevel3 };
     }
 
     private object CallGlossaryList(JsonObject args)
@@ -347,7 +373,7 @@ public sealed class McpServer
         new
         {
             name = "eratrans_apply",
-            description = "Compatibility mode: non-destructively copy gameDir to outDir and write translated ERB/CSV entries back by exact AST spans (UTF-8 BOM).",
+            description = "Compatibility mode: non-destructively copy gameDir to outDir, write translated ERB/GameBase entries back, preserve CSV identifiers, and inject _ERATRANS_TR_NAME display wrapper.",
             inputSchema = new
             {
                 type = "object",
@@ -355,9 +381,27 @@ public sealed class McpServer
                 {
                     gameDir = new { type = "string", description = "Source ERA game directory (never modified)." },
                     outDir = new { type = "string", description = "Target output directory for the patched game copy." },
-                    dbPath = new { type = "string", description = "Optional path to eratrans.db." }
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    preserveCsvIdentifiers = new { type = "boolean", description = "Preserve CSV identifier tables (default true)." },
+                    injectDisplayNames = new { type = "boolean", description = "Inject _ERATRANS_TR_NAME display wrapper (default true)." },
+                    verify = new { type = "boolean", description = "Run headless EmueraVerifier after apply (default false)." }
                 },
                 required = new[] { "gameDir", "outDir" }
+            }
+        },
+        new
+        {
+            name = "eratrans_verify",
+            description = "Run headless EmueraAnalyzer verification on a game directory (optionally comparing against baselineDir).",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    gameDir = new { type = "string", description = "Game directory to verify." },
+                    baselineDir = new { type = "string", description = "Optional original game directory for baseline diff." }
+                },
+                required = new[] { "gameDir" }
             }
         },
         new

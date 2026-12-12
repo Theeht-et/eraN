@@ -64,7 +64,14 @@ public static class Program
                     csvFirst: !args.Contains("--no-csv-first"),
                     dryRun: args.Contains("--dry-run")),
                 "export" => RunExport(GetArg("--db") ?? "eratrans.db", GetArg("--out") ?? "overlay.json"),
-                "apply" => RunApply(GetArg("--game"), GetArg("--db") ?? "eratrans.db", GetArg("--out")),
+                "apply" => RunApply(
+                    GetArg("--game"),
+                    GetArg("--db") ?? "eratrans.db",
+                    GetArg("--out"),
+                    preserveCsvIdentifiers: !args.Contains("--raw-csv"),
+                    injectDisplayNames: !args.Contains("--no-display-inject"),
+                    verify: args.Contains("--verify")),
+                "verify" => RunVerify(GetArg("--game"), GetArg("--baseline")),
                 "glossary-list" => RunGlossaryList(
                     GetArg("--db") ?? "eratrans.db",
                     GetArg("--table"),
@@ -196,16 +203,41 @@ public static class Program
         return 0;
     }
 
-    private static int RunApply(string? gameDir, string dbPath, string? outDir)
+    private static int RunApply(
+        string? gameDir,
+        string dbPath,
+        string? outDir,
+        bool preserveCsvIdentifiers,
+        bool injectDisplayNames,
+        bool verify)
     {
         if (string.IsNullOrWhiteSpace(gameDir)) return Fail("Missing --game <dir>");
         if (string.IsNullOrWhiteSpace(outDir)) return Fail("Missing --out <dir>");
 
         using var store = new SqliteStore(dbPath);
         var occurrences = store.GetWriteBackOccurrences();
-        var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences);
-        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, report }, JsonOpts));
+        var glossary = injectDisplayNames
+            ? store.GetGlossaryEntries(tableFilter: null, onlyTranslated: true, limit: 20000)
+            : null;
+        var options = new WriteBackOptions(preserveCsvIdentifiers, injectDisplayNames);
+        var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences, options, glossary);
+
+        EmueraVerifyReport? verifyReport = verify ? new EmueraVerifier().Verify(outDir) : null;
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, report, verifyReport }, JsonOpts));
         return 0;
+    }
+
+    private static int RunVerify(string? gameDir, string? baselineDir)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return Fail("Missing --game <dir>");
+
+        var verifier = new EmueraVerifier();
+        var report = verifier.Verify(gameDir);
+        EmueraVerifyReport? baseline = !string.IsNullOrWhiteSpace(baselineDir) ? verifier.Verify(baselineDir) : null;
+        int? newLevel2 = baseline != null ? report.Level2Count - baseline.Level2Count : null;
+        int? newLevel3 = baseline != null ? report.Level3Count - baseline.Level3Count : null;
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = report.Success, report, baseline, newLevel2, newLevel3 }, JsonOpts));
+        return report.Success ? 0 : 1;
     }
 
     private static int RunGlossaryList(string dbPath, string? table, bool onlyTranslated, int limit)
@@ -262,7 +294,9 @@ public static class Program
                         [--max-chars 4000] [--max-entries 40] [--max-chunks 0]
                         [--concurrency 1] [--no-csv-first] [--dry-run]
               export    --db <path> --out <file>     Export non-destructive runtime overlay.json
-              apply     --game <dir> --db <path> --out <dir>  Write translations back to a copy of ERB/CSV
+              apply     --game <dir> --db <path> --out <dir>  Write translations back (preserves CSV IDs + injects _ERATRANS_TR_NAME)
+                        [--raw-csv] [--no-display-inject] [--verify]
+              verify    --game <dir> [--baseline <origDir>]  Run headless EmueraAnalyzer verification
               glossary-list --db <path> [--table T] [--translated-only]  List glossary terms
               glossary-set  --db <path> [--table T --original O --translation X]  Upsert glossary terms
               mcp       [--db <path>]                Run stdio MCP Server for AI Agents
