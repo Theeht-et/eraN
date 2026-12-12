@@ -18,8 +18,10 @@ internal static class CaseInsensitivePath
 {
 	/// <summary>
 	/// path が存在しない場合に限り、親ディレクトリを大小無視で走査して実在パスへ解決する。
-	/// 末尾区切り(ディレクトリパス)も保持する。曖昧(同名で大小のみ異なる複数)な場合は
-	/// 旧来の挙動を保つため元の path をそのまま返す。
+	/// 末尾区切り(ディレクトリパス)も保持する。
+	/// 解決規則: 1) `.` / `..` / 空セグメントは解決対象外;
+	/// 2) 厳密一致(<see cref="StringComparison.Ordinal"/>)を最優先;
+	/// 3) 大小無視で一意に一致した場合のみ採用し、複数候補が衝突する場合は元の path を返す。
 	/// </summary>
 	public static string Resolve(string path)
 	{
@@ -33,8 +35,9 @@ internal static class CaseInsensitivePath
 
 		string trimmed = path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 		string name = Path.GetFileName(trimmed);
-		if (string.IsNullOrEmpty(name))
+		if (string.IsNullOrEmpty(name) || name == "." || name == "..")
 			return path;
+
 		// 親ディレクトリ自体も大小不一致の可能性があるため再帰的に解決する。
 		// 空(相対の裸ファイル名)はカレントディレクトリ扱い。
 		string dir = Path.GetDirectoryName(trimmed);
@@ -42,21 +45,30 @@ internal static class CaseInsensitivePath
 		if (!Directory.Exists(dir))
 			return path;
 
-		string match = null;
+		string insensitiveMatch = null;
+		bool ambiguous = false;
 		foreach (var entry in Directory.EnumerateFileSystemEntries(dir))
 		{
-			if (!string.Equals(Path.GetFileName(entry), name, StringComparison.OrdinalIgnoreCase))
+			string entryName = Path.GetFileName(entry);
+			if (string.Equals(entryName, name, StringComparison.Ordinal))
+			{
+				insensitiveMatch = entry;
+				ambiguous = false;
+				break;
+			}
+			if (!string.Equals(entryName, name, StringComparison.OrdinalIgnoreCase))
 				continue;
-			if (match != null)
-				return path; // 曖昧: 静かに一方を選ばず旧挙動を維持
-			match = entry;
+			if (insensitiveMatch == null)
+				insensitiveMatch = entry;
+			else if (!string.Equals(insensitiveMatch, entry, StringComparison.Ordinal))
+				ambiguous = true; // 曖昧: 静かに一方を選ばず旧挙動を維持
 		}
-		if (match == null)
+		if (ambiguous || insensitiveMatch == null)
 			return path;
 		// 元が末尾区切り付き(ディレクトリ指定)なら区切りを復元
 		if (path.Length > trimmed.Length)
-			return match + Path.DirectorySeparatorChar;
-		return match;
+			return insensitiveMatch + Path.DirectorySeparatorChar;
+		return insensitiveMatch;
 	}
 
 	/// <summary>
