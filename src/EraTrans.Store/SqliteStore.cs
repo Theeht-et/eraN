@@ -1,6 +1,7 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using EraTrans.Core.Models;
+using EraTrans.Core.Validation;
 using EraTrans.Emuera;
 using Microsoft.Data.Sqlite;
 
@@ -306,7 +307,12 @@ public sealed class SqliteStore : IDisposable
         using var tx = _conn.BeginTransaction();
         using var checkCmd = _conn.CreateCommand();
         checkCmd.Transaction = tx;
-        checkCmd.CommandText = "SELECT placeholder_sig FROM texts WHERE text_hash = $h;";
+        checkCmd.CommandText = """
+            SELECT t.original, t.placeholder_sig,
+                   COALESCE((SELECT o.command_kind FROM occurrences o WHERE o.text_hash = t.text_hash LIMIT 1), '')
+            FROM texts t
+            WHERE t.text_hash = $h;
+            """;
         var pCheckH = checkCmd.Parameters.Add("$h", SqliteType.Text);
 
         using var updCmd = _conn.CreateCommand();
@@ -340,8 +346,19 @@ public sealed class SqliteStore : IDisposable
         foreach (var item in commits)
         {
             pCheckH.Value = item.Hash;
-            object? sigObj = checkCmd.ExecuteScalar();
-            if (sigObj is null)
+            string? origText = null;
+            string expectedSig = string.Empty;
+            string cmdKind = string.Empty;
+            using (var r = checkCmd.ExecuteReader())
+            {
+                if (r.Read())
+                {
+                    origText = r.GetString(0);
+                    expectedSig = r.GetString(1);
+                    cmdKind = r.GetString(2);
+                }
+            }
+            if (origText is null)
             {
                 rejections.Add(new CommitRejection(item.Hash, "text_hash not found"));
                 continue;
@@ -349,11 +366,18 @@ public sealed class SqliteStore : IDisposable
 
             if (strict)
             {
-                string expectedSig = (string)sigObj;
                 string actualSig = AstExtractor.ExtractPlaceholderSignature(item.Translation);
                 if (!string.Equals(expectedSig, actualSig, StringComparison.Ordinal))
                 {
                     rejections.Add(new CommitRejection(item.Hash, $"Placeholder mismatch: expected [{expectedSig}], got [{actualSig}]"));
+                    continue;
+                }
+
+                var formatIssues = TranslationLinter.ValidateFormat(origText, item.Translation, cmdKind, item.Hash);
+                var firstError = formatIssues.FirstOrDefault(i => i.Severity == LintSeverity.Error);
+                if (firstError is not null)
+                {
+                    rejections.Add(new CommitRejection(item.Hash, $"{firstError.Code}: {firstError.Message}"));
                     continue;
                 }
             }
@@ -646,6 +670,54 @@ public sealed class SqliteStore : IDisposable
         }
 
         return hints;
+    }
+
+
+    public LintReport LintTranslations(
+        int maxPrintCWidth = TranslationLinter.DefaultMaxPrintCWidth,
+        int maxIssues = 200)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = """
+            SELECT t.text_hash, t.original, t.translation,
+                   o.rel_file, o.func_name, o.line_no, o.command_kind
+            FROM occurrences o
+            JOIN texts t ON t.text_hash = o.text_hash
+            WHERE t.stage >= 1 AND t.translation != ''
+            ORDER BY t.tier, o.rel_file, o.line_no, o.span_start;
+            """;
+
+        int checkedCount = 0;
+        int errorCount = 0;
+        int warningCount = 0;
+        var issues = new List<LintIssue>();
+
+        using var reader = cmd.ExecuteReader();
+        while (reader.Read())
+        {
+            checkedCount++;
+            string hash = reader.GetString(0);
+            string orig = reader.GetString(1);
+            string trans = reader.GetString(2);
+            string relFile = reader.GetString(3);
+            string funcName = reader.GetString(4);
+            int lineNo = reader.GetInt32(5);
+            string cmdKind = reader.GetString(6);
+
+            var found = TranslationLinter.LintOccurrence(
+                orig, trans, cmdKind, maxPrintCWidth, hash, relFile, funcName, lineNo);
+
+            foreach (var issue in found)
+            {
+                if (issue.Severity == LintSeverity.Error) errorCount++;
+                else warningCount++;
+
+                if (issues.Count < maxIssues)
+                    issues.Add(issue);
+            }
+        }
+
+        return new LintReport(checkedCount, errorCount, warningCount, issues);
     }
 
     public void Dispose() => _conn.Dispose();
