@@ -235,4 +235,60 @@ public sealed class EraLineSpanScannerTests
                 Directory.Delete(outDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void ExtractFirstArgument_Handles_Quoted_Condition_Inside_Form_Conditional()
+    {
+        string line = @"PRINTBUTTON @""\@ STR == ""はい"" ? 同意 # 拒否 \@"", 1 ; 注释";
+        var arg = EraLineSpanScanner.ExtractFirstArgument(line, "PRINTBUTTON");
+        Assert.NotNull(arg);
+        Assert.True(arg.IsQuoted);
+        Assert.True(arg.IsFormString);
+        Assert.Equal(@"\@ STR == ""はい"" ? 同意 # 拒否 \@", arg.Content);
+        Assert.Equal(arg.Content, line[arg.ContentSpan.Start..arg.ContentSpan.End]);
+    }
+
+    [Fact]
+    public void FindStatementKeywordEnd_Enforces_Word_Boundary()
+    {
+        var (payload, start, _) = EraLineSpanScanner.ExtractPayloadAfterKeyword("PRINTL こんにちは", "PRINT");
+        Assert.Equal("PRINTL こんにちは", payload);
+        Assert.Equal(0, start);
+
+        var arg = EraLineSpanScanner.ExtractFirstArgument(@"PRINTBUTTONS ""はい"", 1", "PRINTBUTTON");
+        Assert.NotNull(arg);
+        Assert.False(arg.IsQuoted);
+    }
+
+    [Fact]
+    public void AstExtractor_Skips_Concatenated_NonLiteral_PrintButton_And_HtmlPrint()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"eratrans_concat_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB");
+        string csvDir = Path.Combine(root, "CSV");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(csvDir, "GameBase.csv"), "タイトル,Test\nバージョン,1\n");
+            File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+                @SYSTEM_TITLE
+                PRINTBUTTON "開始" + "する", 1
+                HTML_PRINT @"<p>" + "本文" + @"</p>"
+                PRINTBUTTON "単独", 2
+                RETURN
+                """);
+
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            var btn = Assert.Single(bundle.Items, i => i.CommandKind == "PRINTBUTTON");
+            Assert.Equal("単独", btn.Original);
+            Assert.DoesNotContain(bundle.Items, i => i.CommandKind == "HTML_PRINT");
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+        }
+    }
 }

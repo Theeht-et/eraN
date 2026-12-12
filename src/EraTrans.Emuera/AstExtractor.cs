@@ -527,7 +527,7 @@ public sealed partial class AstExtractor
     private static (string Payload, int SpanStart, int SpanEnd) ExtractPrintButtonPayload(InstructionLine instr, string rawLine)
     {
         var arg = EraLineSpanScanner.ExtractFirstArgument(rawLine, instr.FunctionCode.ToString());
-        if (arg != null)
+        if (arg is { IsQuoted: true })
             return (arg.Content, arg.ContentSpan.Start, arg.ContentSpan.End);
 
         return (string.Empty, 0, 0);
@@ -536,7 +536,7 @@ public sealed partial class AstExtractor
     private static (string Payload, int SpanStart, int SpanEnd) ExtractHtmlPrintPayload(InstructionLine instr, string rawLine)
     {
         var arg = EraLineSpanScanner.ExtractFirstArgument(rawLine, instr.FunctionCode.ToString());
-        if (arg != null)
+        if (arg is { IsQuoted: true })
             return (arg.Content, arg.ContentSpan.Start, arg.ContentSpan.End);
 
         return (string.Empty, 0, 0);
@@ -863,9 +863,18 @@ public sealed partial class AstExtractor
                 if (cmd.StartsWith("PRINTBUTTON", StringComparison.Ordinal) || cmd is "HTML_PRINT" or "HTML_PRINT_ISLAND")
                 {
                     var arg = EraLineSpanScanner.ExtractFirstArgument(raw, cmd);
-                    payload = arg?.Content ?? string.Empty;
-                    spanStart = arg?.ContentSpan.Start ?? 0;
-                    spanEnd = arg?.ContentSpan.End ?? 0;
+                    if (arg is { IsQuoted: true })
+                    {
+                        payload = arg.Content;
+                        spanStart = arg.ContentSpan.Start;
+                        spanEnd = arg.ContentSpan.End;
+                    }
+                    else
+                    {
+                        payload = string.Empty;
+                        spanStart = 0;
+                        spanEnd = 0;
+                    }
                 }
                 else
                 {
