@@ -9,10 +9,10 @@ namespace EraTrans.Emuera;
 internal static partial class EraSafetyRules
 {
     /// <summary>
-    /// 绝对禁止将参数/返回值用于逻辑查找、动态表或异常抛出的内置函数。
+    /// 绝对禁止将参数/返回值用于逻辑查找、动态表达式求值、动态表或异常抛出的内置函数。
     /// </summary>
     internal static readonly Regex KeySinkFuncRegex = new(
-        @"\b(?:GETNUM|FINDELEMENT|CSVNAME|CSVCALLNAME|CSVABL|CSVTALENT|CSVBASE|CSVEXP|CSVMARK|CSVCSTR|DT_CREATE|DT_COLUMN_ADD|DT_CELL_GET|DT_CELL_GETS|DT_CELL_SET|DT_SELECT|MAP_CREATE|MAP_GET|MAP_HAS|MAP_SET|XML_DOCUMENT|XML_GET|XML_SET|THROW)\b",
+        @"\b(?:GETNUM|FINDELEMENT|STRFORM|EXISTVAR|VARSIZE|GETVAR|SETVAR|GETVARS|SETVARS|CSVNAME|CSVCALLNAME|CSVABL|CSVTALENT|CSVBASE|CSVEXP|CSVMARK|CSVCSTR|DT_CREATE|DT_COLUMN_ADD|DT_CELL_GET|DT_CELL_GETS|DT_CELL_SET|DT_SELECT|MAP_CREATE|MAP_GET|MAP_HAS|MAP_SET|XML_DOCUMENT|XML_GET|XML_SET|THROW)\b",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
     /// <summary>
@@ -42,6 +42,16 @@ internal static partial class EraSafetyRules
     internal static readonly Regex SimpleAssignRegex = new(
         @"^(?<lhs>[A-Za-z0-9_\u3000-\u9fff\uff00-\uffef:]+)\s*(?<op>'=|\+=|=)\s*(?<rhs>.+)$",
         RegexOptions.Compiled);
+
+    /// <summary>
+    /// 系统变量核心 CSV 表名（精细保护规则仅针对这些会作为变量下标的表，排除 CHARA / STR / _RENAME / GAMEBASE）。
+    /// </summary>
+    internal static readonly HashSet<string> CoreIdentifierCsvTables = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "ABL", "TALENT", "MARK", "EXP", "PALAM", "BASE", "MAXBASE",
+        "JUEL", "SOURCE", "EQUIP", "TEQUIP", "STAIN", "ITEM",
+        "FLAG", "CFLAG", "TFLAG", "TCVAR", "EX", "RELATION"
+    };
 
     internal static bool ContainsIdentifier(string expr, string ident)
     {
