@@ -53,7 +53,8 @@ public static class Program
                     GetArg("--map-out")),
                 "commit-ir" => RunCommitIr(
                     GetArg("--db") ?? "eratrans.db",
-                    GetArg("--map") ?? throw new InvalidOperationException("Missing --map <idmap.json>")),
+                    GetArg("--map") ?? throw new InvalidOperationException("Missing --map <idmap.json>"),
+                    args.Contains("--allow-partial", StringComparer.OrdinalIgnoreCase)),
                 "translate" => RunTranslate(
                     dbPath: GetArg("--db") ?? "eratrans.db",
                     tierArg: GetArg("--tier"),
@@ -171,13 +172,13 @@ public static class Program
         return 0;
     }
 
-    private static int RunCommitIr(string dbPath, string mapPath)
+    private static int RunCommitIr(string dbPath, string mapPath, bool allowPartial)
     {
         string aiJson = Console.In.ReadToEnd();
         string mapJson = File.ReadAllText(mapPath);
         using var store = new SqliteStore(dbPath);
         var proto = new PrunedIrProtocol();
-        var result = proto.CommitIr(store, aiJson, mapJson);
+        var result = proto.CommitIr(store, aiJson, mapJson, allowPartial);
         Console.WriteLine(JsonSerializer.Serialize(result, JsonOpts));
         return 0;
     }
@@ -389,7 +390,7 @@ public static class Program
               next      --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
               commit    --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
               next-ir   --db <path> [--tier L1_...] [--map-out <file>]  Fetch Pruned-IR chunk for AI
-              commit-ir --db <path> --map <idmap.json>                   Commit minimal {"id":"trans"} JSON
+              commit-ir --db <path> --map <idmap.json> [--allow-partial] Commit minimal {"id":"trans"} JSON
               translate --db <path> [--tier L1_...]  Run automated LLM batch translation with CSV-first glossary & retry
                         [--api-base <url>] [--api-key <key>] [--model <name>]
                         [--max-chars 4000] [--max-entries 40] [--max-chunks 0]
