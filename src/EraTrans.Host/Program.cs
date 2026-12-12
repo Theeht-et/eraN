@@ -45,6 +45,15 @@ public static class Program
                     int.TryParse(GetArg("--max-chars"), out int mc) ? mc : 6000,
                     int.TryParse(GetArg("--max-entries"), out int me) ? me : 80),
                 "commit" => RunCommit(GetArg("--db") ?? "eratrans.db"),
+                "next-ir" => RunNextIr(
+                    GetArg("--db") ?? "eratrans.db",
+                    GetArg("--tier"),
+                    int.TryParse(GetArg("--max-chars"), out int mc2) ? mc2 : 3500,
+                    int.TryParse(GetArg("--max-entries"), out int me2) ? me2 : 80,
+                    GetArg("--map-out")),
+                "commit-ir" => RunCommitIr(
+                    GetArg("--db") ?? "eratrans.db",
+                    GetArg("--map") ?? throw new InvalidOperationException("Missing --map <idmap.json>")),
                 "translate" => RunTranslate(
                     dbPath: GetArg("--db") ?? "eratrans.db",
                     tierArg: GetArg("--tier"),
@@ -114,7 +123,8 @@ public static class Program
             ok = true,
             dbPath,
             functionCount = bundle.Functions.Count,
-            occurrenceCount = bundle.Items.Count
+            occurrenceCount = bundle.Items.Count,
+            diagnostics = bundle.Diagnostics
         }, JsonOpts));
         return 0;
     }
@@ -136,6 +146,39 @@ public static class Program
         using var store = new SqliteStore(dbPath);
         var chunk = store.GetNextWorkChunk(tier, maxChars, maxEntries);
         Console.WriteLine(JsonSerializer.Serialize(new { ok = true, chunk }, JsonOpts));
+        return 0;
+    }
+
+    private static int RunNextIr(string dbPath, string? tierArg, int maxChars, int maxEntries, string? mapOut)
+    {
+        var tier = Enum.TryParse<TranslationTier>(tierArg, true, out var parsed)
+            ? parsed
+            : TranslationTier.L1_CoreSkeleton;
+
+        using var store = new SqliteStore(dbPath);
+        var proto = new PrunedIrProtocol();
+        var payload = proto.BuildNextIr(store, tier, maxChars, maxEntries);
+        if (payload is null)
+        {
+            Console.WriteLine(JsonSerializer.Serialize(new { ok = true, payload = (object?)null }, JsonOpts));
+            return 0;
+        }
+        if (!string.IsNullOrWhiteSpace(mapOut))
+        {
+            File.WriteAllText(mapOut, JsonSerializer.Serialize(payload.IdMap, JsonOpts));
+        }
+        Console.WriteLine(JsonSerializer.Serialize(payload, JsonOpts));
+        return 0;
+    }
+
+    private static int RunCommitIr(string dbPath, string mapPath)
+    {
+        string aiJson = Console.In.ReadToEnd();
+        string mapJson = File.ReadAllText(mapPath);
+        using var store = new SqliteStore(dbPath);
+        var proto = new PrunedIrProtocol();
+        var result = proto.CommitIr(store, aiJson, mapJson);
+        Console.WriteLine(JsonSerializer.Serialize(result, JsonOpts));
         return 0;
     }
 
@@ -345,6 +388,8 @@ public static class Program
               stats     --db <path>                  Show L0-L3 translation progress statistics
               next      --db <path> [--tier L1_...]  Fetch next chunk with folded branch_path context
               commit    --db <path>                  Read [{hash, translation}] from stdin & auto-propagate
+              next-ir   --db <path> [--tier L1_...] [--map-out <file>]  Fetch Pruned-IR chunk for AI
+              commit-ir --db <path> --map <idmap.json>                   Commit minimal {"id":"trans"} JSON
               translate --db <path> [--tier L1_...]  Run automated LLM batch translation with CSV-first glossary & retry
                         [--api-base <url>] [--api-key <key>] [--model <name>]
                         [--max-chars 4000] [--max-entries 40] [--max-chunks 0]

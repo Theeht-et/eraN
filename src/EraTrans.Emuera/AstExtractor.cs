@@ -38,7 +38,8 @@ public sealed record ExtractedItem(
 
 public sealed record ExtractionBundle(
     IReadOnlyList<ExtractedFunction> Functions,
-    IReadOnlyList<ExtractedItem> Items
+    IReadOnlyList<ExtractedItem> Items,
+    ExtractionDiagnostics? Diagnostics = null
 );
 
 public sealed partial class AstExtractor
@@ -138,11 +139,12 @@ public sealed partial class AstExtractor
 
         var outFuncs = new List<ExtractedFunction>();
         var outItems = new List<ExtractedItem>();
+        ExtractionDiagnostics? lastDiagnostics = null;
 
         bool astSucceeded = false;
         if (Directory.Exists(erbRoot) && Directory.Exists(csvRoot))
         {
-            astSucceeded = TryExtractWithEmueraAst(gameDirectory, erbRoot, outFuncs, outItems);
+            astSucceeded = TryExtractWithEmueraAst(gameDirectory, erbRoot, outFuncs, outItems, out lastDiagnostics);
         }
 
         if (!astSucceeded && Directory.Exists(erbRoot))
@@ -155,16 +157,18 @@ public sealed partial class AstExtractor
             ExtractCsvEntries(gameDirectory, csvRoot, outItems);
         }
 
-        return new ExtractionBundle(outFuncs, outItems);
+        return new ExtractionBundle(outFuncs, outItems, lastDiagnostics);
     }
 
     private bool TryExtractWithEmueraAst(
         string gameDirectory,
         string erbRoot,
         List<ExtractedFunction> outFuncs,
-        List<ExtractedItem> outItems)
+        List<ExtractedItem> outItems,
+        out ExtractionDiagnostics? diagnostics)
     {
         bool inspected = false;
+        ExtractionDiagnostics? localDiag = null;
         var lineCache = new Dictionary<string, string[]>(StringComparer.OrdinalIgnoreCase);
 
         string[] GetLines(string fullPath)
@@ -234,6 +238,12 @@ public sealed partial class AstExtractor
             var funcMeta = new Dictionary<string, (string RelFile, int LineCount, bool IsEvent)>(StringComparer.OrdinalIgnoreCase);
             var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
             var dynamicCallPrefixes = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase);
+
+            var (safeCallMap, unsafeCallMap) = SafeCallAnalyzer.Analyze(
+                allLabels, GetRawLine, StandardPrintCodes, HtmlPrintCodes, PrintButtonCodes);
+            int safeCallArgCount = 0;
+            int blockedCallArgCount = 0;
+            var unresolvedCalls = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
 
             foreach (var label in allLabels)
             {
@@ -401,12 +411,60 @@ public sealed partial class AstExtractor
                             branchPath,
                             splitLarge ? currentBlock : null);
                     }
+                    else if (code is FunctionCode.CALL or FunctionCode.CALLFORM or FunctionCode.TRYCALL or FunctionCode.TRYCALLFORM
+                        or FunctionCode.TRYCCALL or FunctionCode.TRYCCALLFORM or FunctionCode.CALLF or FunctionCode.CALLFORMF)
+                    {
+                        string rawLine = GetRawLine(instr.Position);
+                        var (callee, argSpans) = SafeCallAnalyzer.ExtractCallQuotedArgs(rawLine);
+                        if (!string.IsNullOrEmpty(callee) && argSpans.Count > 0)
+                        {
+                            foreach (var a in argSpans)
+                            {
+                                if (!JapaneseCharRegex().IsMatch(a.Payload) || IsNoiseOrAsciiArt(a.Payload))
+                                    continue;
+                                if (safeCallMap.TryGetValue(callee, out var safeIdx) && safeIdx.Contains(a.ArgIndex))
+                                {
+                                    safeCallArgCount++;
+                                    AddErbItemIfTranslatable(
+                                        outItems,
+                                        a.Payload,
+                                        ftier,
+                                        rel,
+                                        fn,
+                                        instr.Position.Value.LineNo,
+                                        a.SpanStart,
+                                        a.SpanEnd,
+                                        "SAFE_CALL_ARG",
+                                        branchPath,
+                                        splitLarge ? currentBlock : null);
+                                }
+                                else if (unsafeCallMap.TryGetValue(callee, out var badIdx) && badIdx.Contains(a.ArgIndex))
+                                {
+                                    blockedCallArgCount++;
+                                }
+                                else
+                                {
+                                    unresolvedCalls[callee] = unresolvedCalls.GetValueOrDefault(callee) + 1;
+                                }
+                            }
+                        }
+                    }
 
                     cur = cur.NextLine;
                 }
             }
+            localDiag = new ExtractionDiagnostics(
+                SafeCallFuncCount: safeCallMap.Count,
+                SafeCallArgCount: safeCallArgCount,
+                BlockedCallArgCount: blockedCallArgCount,
+                TopUnresolvedCalls: unresolvedCalls
+                    .OrderByDescending(kv => kv.Value)
+                    .Take(10)
+                    .Select(kv => new UnresolvedCallStat(kv.Key, kv.Value))
+                    .ToList());
         });
 
+        diagnostics = localDiag;
         return inspected;
     }
 
