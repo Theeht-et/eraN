@@ -53,6 +53,15 @@ public sealed partial class AstExtractor
 
     private static readonly string[] EntryPrefixes = ["EVENT", "COM", "ABLUP", "SHOW_", "USER", "SYSTEM_"];
 
+    private static readonly HashSet<string> CoreSkeletonRoots = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SYSTEM_TITLE", "TITLE_LOADGAME", "EVENTFIRST", "EVENTLOAD",
+        "SHOW_SHOP", "USERSHOP", "SHOW_USERCOM", "USERCOM", "SYSTEM_AUTOSAVE"
+    };
+
+    private const int CoreSkeletonMaxDepth = 2;
+    private const int MaxDynamicFanoutForSkeleton = 5;
+
     private static readonly HashSet<string> SkippedCsvFiles = new(StringComparer.OrdinalIgnoreCase)
     {
         "_REPLACE", "VARIABLESIZE", "_DEFAULT", "_FIXED"
@@ -278,11 +287,13 @@ public sealed partial class AstExtractor
             }
 
             var reachable = ComputeReachableFunctions(funcMeta.Keys, callEdges, fn => funcMeta[fn].IsEvent, dynamicCallPrefixes);
+            var skeletonDepths = ComputeSkeletonDepths(funcMeta.Keys, callEdges, dynamicCallPrefixes);
 
             foreach (var (fn, (rel, lineCount, _)) in funcMeta)
             {
                 bool isReach = reachable.Contains(fn);
-                outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ClassifyTier(rel, isReach), lineCount));
+                int? depth = skeletonDepths.TryGetValue(fn, out int d) ? d : null;
+                outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ClassifyTier(rel, isReach, depth), lineCount));
             }
 
             foreach (var label in allLabels)
@@ -290,7 +301,8 @@ public sealed partial class AstExtractor
                 string fn = label.LabelName;
                 string rel = GetRelFile(label.Position);
                 bool isReach = reachable.Contains(fn);
-                TranslationTier ftier = ClassifyTier(rel, isReach);
+                int? depth = skeletonDepths.TryGetValue(fn, out int d) ? d : null;
+                TranslationTier ftier = ClassifyTier(rel, isReach, depth);
                 int totalLines = funcMeta[fn].LineCount;
                 bool splitLarge = totalLines > 300;
 
@@ -780,6 +792,78 @@ public sealed partial class AstExtractor
         return reachable;
     }
 
+    public static Dictionary<string, int> ComputeSkeletonDepths(
+        IEnumerable<string> allFuncs,
+        Dictionary<string, HashSet<string>> callEdges,
+        Dictionary<string, HashSet<string>>? dynamicCallPrefixes = null,
+        int maxDepth = CoreSkeletonMaxDepth,
+        int maxDynamicFanout = MaxDynamicFanoutForSkeleton)
+    {
+        var funcSet = new HashSet<string>(allFuncs, StringComparer.OrdinalIgnoreCase);
+        var depths = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var queue = new Queue<string>();
+
+        var prefixMatches = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (dynamicCallPrefixes != null)
+        {
+            foreach (var prefixes in dynamicCallPrefixes.Values)
+            {
+                foreach (string p in prefixes)
+                    prefixMatches.TryAdd(p, new List<string>());
+            }
+            if (prefixMatches.Count > 0)
+            {
+                var uniquePrefixes = prefixMatches.Keys.ToArray();
+                foreach (string fn in funcSet)
+                {
+                    foreach (string p in uniquePrefixes)
+                    {
+                        if (fn.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                            prefixMatches[p].Add(fn);
+                    }
+                }
+            }
+        }
+
+        foreach (string fn in funcSet)
+        {
+            if (CoreSkeletonRoots.Contains(fn) && depths.TryAdd(fn, 0))
+                queue.Enqueue(fn);
+        }
+
+        while (queue.Count > 0)
+        {
+            string cur = queue.Dequeue();
+            int curDepth = depths[cur];
+            if (curDepth >= maxDepth) continue;
+
+            if (callEdges.TryGetValue(cur, out var targets))
+            {
+                foreach (string nxt in targets)
+                {
+                    if (funcSet.Contains(nxt) && depths.TryAdd(nxt, curDepth + 1))
+                        queue.Enqueue(nxt);
+                }
+            }
+
+            if (dynamicCallPrefixes != null && dynamicCallPrefixes.TryGetValue(cur, out var prefixes))
+            {
+                foreach (string p in prefixes)
+                {
+                    if (!prefixMatches.TryGetValue(p, out var matched)) continue;
+                    if (matched.Count == 0 || matched.Count > maxDynamicFanout) continue;
+                    foreach (string nxt in matched)
+                    {
+                        if (depths.TryAdd(nxt, curDepth + 1))
+                            queue.Enqueue(nxt);
+                    }
+                }
+            }
+        }
+
+        return depths;
+    }
+
     private static void AddErbItemIfTranslatable(
         List<ExtractedItem> outItems,
         string payload,
@@ -862,11 +946,13 @@ public sealed partial class AstExtractor
         }
 
         var reachable = ComputeReachableFunctions(funcDefs.Keys, callEdges);
+        var skeletonDepths = ComputeSkeletonDepths(funcDefs.Keys, callEdges);
 
         foreach (var (fn, (rel, flines)) in funcDefs)
         {
             bool isReach = reachable.Contains(fn);
-            TranslationTier ftier = ClassifyTier(rel, isReach);
+            int? depth = skeletonDepths.TryGetValue(fn, out int d) ? d : null;
+            TranslationTier ftier = ClassifyTier(rel, isReach, depth);
             outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ftier, flines.Count));
 
             bool splitLarge = flines.Count > 300;
@@ -1221,15 +1307,11 @@ public sealed partial class AstExtractor
             .OrderBy(v => v, StringComparer.Ordinal));
     }
 
-    public static TranslationTier ClassifyTier(string relFile, bool isReachable)
+    public static TranslationTier ClassifyTier(string relFile, bool isReachable, int? skeletonDepth = null)
     {
         string norm = relFile.Replace('\\', '/');
-        if (!isReachable && (norm.Contains("OLD FILE", StringComparison.OrdinalIgnoreCase) ||
-                             norm.Contains("old_", StringComparison.OrdinalIgnoreCase) ||
-                             norm.Contains("_backup", StringComparison.OrdinalIgnoreCase)))
-        {
+        if (!isReachable)
             return TranslationTier.L0_DeadOrNoise;
-        }
 
         if (norm.StartsWith("CSV/", StringComparison.OrdinalIgnoreCase))
         {
@@ -1239,15 +1321,6 @@ public sealed partial class AstExtractor
                 : TranslationTier.L1_CoreSkeleton;
         }
 
-        if (norm.Contains("02_TitlePage", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("03_System", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("04_NewGame", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("07_Shop", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("01_Function", StringComparison.OrdinalIgnoreCase))
-        {
-            return TranslationTier.L1_CoreSkeleton;
-        }
-
         if (norm.Contains("口上", StringComparison.Ordinal) ||
             norm.Contains("初期セット", StringComparison.Ordinal) ||
             norm.Contains("/KOJO", StringComparison.OrdinalIgnoreCase))
@@ -1255,27 +1328,16 @@ public sealed partial class AstExtractor
             return TranslationTier.L3_BulkContentAndKojo;
         }
 
-        if (isReachable && !norm.Contains("/DEBUG/", StringComparison.OrdinalIgnoreCase))
+        if (norm.Contains("/DEBUG/", StringComparison.OrdinalIgnoreCase))
         {
-            string fileStem = Path.GetFileNameWithoutExtension(norm);
-            if ((norm.Contains("/SYSTEM/", StringComparison.OrdinalIgnoreCase) &&
-                 !norm.Contains("/EVENT_DAILY/", StringComparison.OrdinalIgnoreCase)) ||
-                fileStem.Equals("SHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.Equals("SHOP_LIFE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.Equals("SHOP_SLG", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("TITLE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("SYSTEM_TITLE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("NEWGAME", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("NEWLOOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("SHOW_SHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("USERSHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("START_MESSAGE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("CONFIG", StringComparison.OrdinalIgnoreCase))
-            {
-                return TranslationTier.L1_CoreSkeleton;
-            }
+            return TranslationTier.L2_ReachableGameplay;
         }
 
-        return isReachable ? TranslationTier.L2_ReachableGameplay : TranslationTier.L0_DeadOrNoise;
+        if (skeletonDepth is int depth && depth <= CoreSkeletonMaxDepth)
+        {
+            return TranslationTier.L1_CoreSkeleton;
+        }
+
+        return TranslationTier.L2_ReachableGameplay;
     }
 }
