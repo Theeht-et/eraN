@@ -136,4 +136,103 @@ public sealed class EraLineSpanScannerTests
                 Directory.Delete(outDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void ExtractPayloadTextSpans_Maps_Form_And_Ternary_SubSegments_To_Absolute_Line_Spans()
+    {
+        string line = @"  PRINTFORML %CALLNAME:MASTER%は\@TALENT:恋慕?嬉しそうに#静かに\@微笑んだ";
+        var spans = EraLineSpanScanner.ExtractPayloadTextSpans(line, "PRINTFORML");
+
+        Assert.Equal(4, spans.Count);
+
+        Assert.Equal("は", spans[0].Text);
+        Assert.False(spans[0].IsInConditional);
+        Assert.Null(spans[0].BranchRole);
+        Assert.Equal("は", spans[0].AbsoluteSpan.Slice(line));
+
+        Assert.Equal("嬉しそうに", spans[1].Text);
+        Assert.True(spans[1].IsInConditional);
+        Assert.Equal("then", spans[1].BranchRole);
+        Assert.Equal("嬉しそうに", spans[1].AbsoluteSpan.Slice(line));
+
+        Assert.Equal("静かに", spans[2].Text);
+        Assert.True(spans[2].IsInConditional);
+        Assert.Equal("else", spans[2].BranchRole);
+        Assert.Equal("静かに", spans[2].AbsoluteSpan.Slice(line));
+
+        Assert.Equal("微笑んだ", spans[3].Text);
+        Assert.False(spans[3].IsInConditional);
+        Assert.Null(spans[3].BranchRole);
+        Assert.Equal("微笑んだ", spans[3].AbsoluteSpan.Slice(line));
+    }
+
+    [Fact]
+    public void ExtractFirstArgTextSpans_Handles_PrintButton_FormString_And_Nested_Ternary()
+    {
+        string line = @"PRINTBUTTON @""%CALLNAME:TARGET%に\@FLAG:0?\@FLAG:1?深く#軽く\@#普通\@話す"", 1 ; 注释";
+        var spans = EraLineSpanScanner.ExtractFirstArgTextSpans(line, "PRINTBUTTON");
+
+        Assert.Equal(5, spans.Count);
+        Assert.Equal(["に", "深く", "軽く", "普通", "話す"], spans.Select(s => s.Text).ToArray());
+        Assert.Equal(new string?[] { null, "then.then", "then.else", "else", null }, spans.Select(s => s.BranchRole).ToArray());
+
+        foreach (var s in spans)
+        {
+            Assert.Equal(s.Text, s.AbsoluteSpan.Slice(line));
+        }
+
+        var topOnly = EraLineSpanScanner.ExtractFirstArgTextSpans(line, "PRINTBUTTON", includeConditionalBranches: false);
+        Assert.Equal(["に", "話す"], topOnly.Select(s => s.Text).ToArray());
+    }
+
+    [Fact]
+    public void SubSegment_AbsoluteSpans_Enable_Partial_Line_WriteBack_Preserving_Form_Syntax()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"eratrans_subspan_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB");
+        string csvDir = Path.Combine(root, "CSV");
+        string outDir = Path.Combine(Path.GetTempPath(), $"eratrans_subspan_out_{Guid.NewGuid():N}");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        try
+        {
+            File.WriteAllText(Path.Combine(csvDir, "GameBase.csv"), "タイトル,Test\nバージョン,1\n");
+            string line = @"PRINTFORML %CALLNAME:MASTER%は\@TALENT:恋慕?嬉しそうに#静かに\@微笑んだ";
+            File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), $"@SYSTEM_TITLE\n{line}\nRETURN\n");
+
+            var subSpans = EraLineSpanScanner.ExtractPayloadTextSpans(line, "PRINTFORML");
+            var translations = new Dictionary<string, string>
+            {
+                ["は"] = "",
+                ["嬉しそうに"] = "开心地",
+                ["静かに"] = "平静地",
+                ["微笑んだ"] = "笑了"
+            };
+
+            var writeItems = subSpans
+                .Select(s => new WriteBackOccurrence(
+                    "ERB/MAIN.ERB",
+                    LineNo: 2,
+                    s.AbsoluteSpan.Start,
+                    s.AbsoluteSpan.End,
+                    s.Text,
+                    translations[s.Text]))
+                .ToList();
+
+            var report = new SourceWriteBack().ApplyToDirectory(root, outDir, writeItems);
+            Assert.Equal(4, report.AppliedOccurrences);
+            Assert.Equal(0, report.SkippedOccurrences);
+
+            string written = File.ReadAllText(Path.Combine(outDir, "ERB", "MAIN.ERB"));
+            Assert.Contains(@"PRINTFORML %CALLNAME:MASTER%\@TALENT:恋慕?开心地#平静地\@笑了", written);
+        }
+        finally
+        {
+            if (Directory.Exists(root))
+                Directory.Delete(root, recursive: true);
+            if (Directory.Exists(outDir))
+                Directory.Delete(outDir, recursive: true);
+        }
+    }
 }
