@@ -57,10 +57,16 @@ public static class TranslationLinter
     /// <summary>
     /// 剥离 %VAR% / {EXPR} / \@COND?A#B\@ 动态占位符后，测量静态文本部分的显示宽度。
     /// </summary>
-    public static int GetStaticDisplayWidth(string? text)
+    public static int GetStaticDisplayWidth(string? text) => GetStaticDisplayWidth(text, commandKind: null);
+
+    public static int GetStaticDisplayWidth(string? text, string? commandKind)
     {
         if (string.IsNullOrEmpty(text)) return 0;
-        string stripped = EraFormParser.ExtractStaticText(text);
+        string target = !string.IsNullOrWhiteSpace(commandKind) &&
+                        commandKind.StartsWith("HTML_PRINT", StringComparison.OrdinalIgnoreCase)
+            ? EraHtmlParser.ExtractPlainText(text)
+            : text;
+        string stripped = EraFormParser.ExtractStaticText(target);
         return EraDisplayWidth.GetWidth(stripped);
     }
 
@@ -144,6 +150,33 @@ public static class TranslationLinter
             }
         }
 
+        // 4. HTML_PRINT 子集结构与锁定属性校验
+        if (!string.IsNullOrWhiteSpace(commandKind) &&
+            commandKind.StartsWith("HTML_PRINT", StringComparison.OrdinalIgnoreCase))
+        {
+            var origHtml = EraHtmlParser.Parse(original);
+            var trHtml = EraHtmlParser.Parse(translation);
+            if (!origHtml.HasStructureError && trHtml.HasStructureError)
+            {
+                issues.Add(new LintIssue(
+                    LintSeverity.Error,
+                    "HTML_UNBALANCED_TAG",
+                    $"HTML_PRINT contains unclosed or unmatched tags (unclosed={trHtml.HasUnclosedTag}, unmatchedClose={trHtml.HasUnmatchedCloseTag}).",
+                    textHash, relFile, funcName, lineNo, commandKind));
+            }
+
+            var origSig = EraHtmlParser.ExtractStructureSignature(original);
+            var trSig = EraHtmlParser.ExtractStructureSignature(translation);
+            if (!origSig.SequenceEqual(trSig, StringComparer.OrdinalIgnoreCase))
+            {
+                issues.Add(new LintIssue(
+                    LintSeverity.Error,
+                    "HTML_STRUCTURE_MISMATCH",
+                    $"HTML_PRINT structure mismatch: expected [{string.Join(" ", origSig)}], got [{string.Join(" ", trSig)}].",
+                    textHash, relFile, funcName, lineNo, commandKind));
+            }
+        }
+
         return issues;
     }
 
@@ -166,8 +199,8 @@ public static class TranslationLinter
         if (string.IsNullOrEmpty(translation))
             return issues;
 
-        int origW = GetStaticDisplayWidth(original);
-        int transW = GetStaticDisplayWidth(translation);
+        int origW = GetStaticDisplayWidth(original, commandKind);
+        int transW = GetStaticDisplayWidth(translation, commandKind);
 
         if (IsFixedColumnCommand(commandKind))
         {

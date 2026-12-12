@@ -4,6 +4,7 @@ using System.Text.Json;
 using System.Text.RegularExpressions;
 using EraTrans.Core.Models;
 using EraTrans.Core.Text;
+using EraTrans.Core.Validation;
 using EraTrans.Store;
 
 namespace EraTrans.Host.Translation;
@@ -51,14 +52,8 @@ public sealed partial class PrunedIrProtocol
         "PRINTSINGLE", "PRINTSINGLEFORM"
     };
 
-    [GeneratedRegex(@"<(/?)([a-zA-Z0-9_]+)([^>]*)>")]
-    private static partial Regex HtmlTagRegex();
-
     [GeneratedRegex(@"(?:,|\b)\s*(\d+)\s*(?:,|\s*(?:LEFT|RIGHT)\s*)?(?:%|\})", RegexOptions.IgnoreCase)]
     private static partial Regex FormatWidthRegex();
-
-    [GeneratedRegex(@"\b(value|src|srcb|srcm|color|bcolor|align|width|height|xpos|ypos|display|pos)\s*=\s*(['""])(.*?)\2", RegexOptions.IgnoreCase)]
-    private static partial Regex HtmlLockedAttrRegex();
 
     public PrunedIrPayload? BuildNextIr(SqliteStore store, TranslationTier tier, int maxChars, int maxEntries)
     {
@@ -280,11 +275,19 @@ public sealed partial class PrunedIrProtocol
             return "Empty translation.";
 
         // 1. Placeholder signature invariance (%...%, {...}, normalized \@cond?nested#nested\@)
-        string origSig = EraTextUtils.ExtractPlaceholderSignature(original);
-        string trSig = EraTextUtils.ExtractPlaceholderSignature(translation);
-        if (!string.Equals(origSig, trSig, StringComparison.Ordinal))
+        //    仅对 FORM 类指令（或原文含成对三元块的指令）做占位符签名校验，避免 PRINTL 50%...100% 误判
+        bool checkFormPlaceholders = TranslationLinter.IsFormLikeCommand(commandKind)
+            || commandKind.Equals("PRINTBUTTON", StringComparison.OrdinalIgnoreCase)
+            || EraFormParser.Parse(original).HasDynamicSegments && original.Contains("\\@", StringComparison.Ordinal);
+
+        if (checkFormPlaceholders)
         {
-            return $"Placeholder mismatch: expected [{origSig}], got [{trSig}]";
+            string origSig = EraTextUtils.ExtractPlaceholderSignature(original);
+            string trSig = EraTextUtils.ExtractPlaceholderSignature(translation);
+            if (!string.Equals(origSig, trSig, StringComparison.Ordinal))
+            {
+                return $"Placeholder mismatch: expected [{origSig}], got [{trSig}]";
+            }
         }
 
         // 2. Balanced \@...\@ ternary check
@@ -295,11 +298,18 @@ public sealed partial class PrunedIrProtocol
             return $"Unbalanced ternary delimiter \\@: expected {origAt}, got {trAt}";
         }
 
-        // 3. HTML_PRINT tag & locked attribute invariance
+        // 3. HTML_PRINT tag balance & locked attribute invariance (via EraHtmlParser)
         if (commandKind.StartsWith("HTML_PRINT", StringComparison.OrdinalIgnoreCase))
         {
-            var origTags = ExtractHtmlSignature(original);
-            var trTags = ExtractHtmlSignature(translation);
+            var origHtml = EraHtmlParser.Parse(original);
+            var trHtml = EraHtmlParser.Parse(translation);
+            if (!origHtml.HasStructureError && trHtml.HasStructureError)
+            {
+                return $"HTML_PRINT unbalanced tag (unclosed={trHtml.HasUnclosedTag}, unmatchedClose={trHtml.HasUnmatchedCloseTag})";
+            }
+
+            var origTags = EraHtmlParser.ExtractStructureSignature(original);
+            var trTags = EraHtmlParser.ExtractStructureSignature(translation);
             if (!origTags.SequenceEqual(trTags, StringComparer.OrdinalIgnoreCase))
             {
                 return $"HTML_PRINT structure mismatch: expected [{string.Join(" ", origTags)}], got [{string.Join(" ", trTags)}]";
@@ -307,22 +317,6 @@ public sealed partial class PrunedIrProtocol
         }
 
         return null;
-    }
-
-    private static List<string> ExtractHtmlSignature(string text)
-    {
-        var list = new List<string>();
-        foreach (Match m in HtmlTagRegex().Matches(text))
-        {
-            string slash = m.Groups[1].Value;
-            string tagName = m.Groups[2].Value.ToLowerInvariant();
-            string attrsRaw = m.Groups[3].Value;
-            var lockedAttrs = HtmlLockedAttrRegex().Matches(attrsRaw)
-                .Select(a => $"{a.Groups[1].Value.ToLowerInvariant()}={a.Groups[3].Value}")
-                .OrderBy(x => x, StringComparer.Ordinal);
-            list.Add($"<{slash}{tagName} {string.Join(" ", lockedAttrs)}>");
-        }
-        return list;
     }
 
     private static string BuildSemanticTags(AgentWorkItem item)
