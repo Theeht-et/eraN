@@ -238,8 +238,10 @@ public sealed class McpServer
             ? mapStr
             : idMapNode.ToJsonString();
 
+        bool allowPartial = args["allowPartial"]?.GetValue<bool>() ?? false;
+
         using var store = new SqliteStore(dbPath);
-        return new PrunedIrProtocol().CommitIr(store, aiJson, mapJson);
+        return new PrunedIrProtocol().CommitIr(store, aiJson, mapJson, allowPartial);
     }
 
     private object CallExport(JsonObject args)
@@ -498,7 +500,8 @@ public sealed class McpServer
                 {
                     dbPath = new { type = "string", description = "Optional path to eratrans.db." },
                     translations = new { type = "object", description = "JSON object (or JSON string) mapping short IDs like S001 to translated strings." },
-                    idMap = new { type = "object", description = "IdMap object (or JSON string) returned by eratrans_next_ir." }
+                    idMap = new { type = "object", description = "IdMap object (or JSON string) returned by eratrans_next_ir." },
+                    allowPartial = new { type = "boolean", description = "Optional. Skip missing ID errors for partial commits (already-translated IDs are always skipped automatically)." }
                 },
                 required = new[] { "translations", "idMap" }
             }

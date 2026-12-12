@@ -1,3 +1,5 @@
+using System.Text.Json;
+using System.Text.Json.Nodes;
 using EraTrans.Core.Models;
 using EraTrans.Emuera;
 using EraTrans.Host.Translation;
@@ -68,6 +70,81 @@ public sealed class PrunedIrChunkingTests
             int ifCloseIdx = erbPayload.IrPrompt.IndexOf("# ENDIF", StringComparison.Ordinal);
             int secondFuncIdx = erbPayload.IrPrompt.IndexOf("[FUNC] @SHOW_SHOP", StringComparison.Ordinal);
             Assert.True(ifCloseIdx > 0 && secondFuncIdx > ifCloseIdx);
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void LintTranslation_AllowsTernaryDisplayTranslation_WhileBlockingConditionOrPlaceholderCorruption()
+    {
+        string origSimple = @"\@ FLAG:0 == 1 ? 無所属 # 変更 \@";
+        Assert.Null(PrunedIrProtocol.LintTranslation(origSimple, @"\@ FLAG:0 == 1 ? 无所属 # 变更 \@", "PRINTFORM"));
+        Assert.NotNull(PrunedIrProtocol.LintTranslation(origSimple, @"\@ FLAG:1 == 1 ? 无所属 # 变更 \@", "PRINTFORM"));
+        Assert.NotNull(PrunedIrProtocol.LintTranslation(origSimple, @"\@ FLAG:0 == 1 ? 无所属 # 变更", "PRINTFORM"));
+
+        string origNested = @"\@ A ? %CALLNAME:TARGET%は好き # %CALLNAME:TARGET%が嫌い \@";
+        Assert.Null(PrunedIrProtocol.LintTranslation(origNested, @"\@ A ? 喜欢%CALLNAME:TARGET% # 讨厌%CALLNAME:TARGET% \@", "PRINTFORM"));
+        Assert.NotNull(PrunedIrProtocol.LintTranslation(origNested, @"\@ A ? 喜欢对方 # 讨厌%CALLNAME:TARGET% \@", "PRINTFORM"));
+    }
+
+    [Fact]
+    public void CommitIr_PartialRetry_SkipsAlreadyTranslated_AndSupportsAllowPartial()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_partial_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB", "SYSTEM");
+        string csvDir = Path.Combine(root, "CSV");
+        string dbPath = Path.Combine(root, "eratrans.db");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+            @SYSTEM_TITLE
+            PRINTL 最初のメッセージ
+            PRINTFORML \@ FLAG:0 == 1 ? 無所属 # 変更 \@
+            """);
+
+        try
+        {
+            var bundle = new AstExtractor().ExtractFromGame(root);
+            using var store = new SqliteStore(dbPath);
+            store.SaveExtraction(bundle);
+
+            var proto = new PrunedIrProtocol();
+            var payload = proto.BuildNextIr(store, TranslationTier.L1_CoreSkeleton, maxChars: 12000, maxEntries: 50);
+            Assert.NotNull(payload);
+            Assert.Equal(2, payload!.ItemCount);
+
+            string mapJson = JsonSerializer.Serialize(payload.IdMap);
+            var ids = payload.IdMap.Keys.ToList();
+
+            // 1. 仅提交第1条且 allowPartial=false 时，第2条仍在 Pending，应报 Missing translation
+            string firstOnlyJson = JsonSerializer.Serialize(new Dictionary<string, string>
+            {
+                [ids[0]] = "第一条消息"
+            });
+            var firstNode = JsonNode.Parse(JsonSerializer.Serialize(proto.CommitIr(store, firstOnlyJson, mapJson)))!;
+            Assert.False(firstNode["ok"]!.GetValue<bool>());
+            Assert.Equal(1, firstNode["acceptedCount"]!.GetValue<int>());
+            Assert.Equal(1, firstNode["linterRejectedCount"]!.GetValue<int>());
+
+            // 2. 使用同一份 idmap 仅补交第2条（含三元内联条件译文）时，已翻译的第1条应自动跳过不再报错
+            string secondOnlyJson = JsonSerializer.Serialize(new Dictionary<string, string>
+            {
+                [ids[1]] = @"\@ FLAG:0 == 1 ? 无所属 # 变更 \@"
+            });
+            var retryNode = JsonNode.Parse(JsonSerializer.Serialize(proto.CommitIr(store, secondOnlyJson, mapJson)))!;
+            Assert.True(retryNode["ok"]!.GetValue<bool>());
+            Assert.Equal(1, retryNode["acceptedCount"]!.GetValue<int>());
+            Assert.Equal(0, retryNode["linterRejectedCount"]!.GetValue<int>());
+
+            // 3. allowPartial=true 时，即使漏掉未翻译条目也应允许局部提交且不报 Missing
+            string emptyPartialJson = "{}";
+            var allowPartialNode = JsonNode.Parse(JsonSerializer.Serialize(proto.CommitIr(store, emptyPartialJson, mapJson, allowPartial: true)))!;
+            Assert.True(allowPartialNode["ok"]!.GetValue<bool>());
+            Assert.Equal(0, allowPartialNode["linterRejectedCount"]!.GetValue<int>());
         }
         finally
         {

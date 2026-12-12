@@ -408,6 +408,35 @@ public sealed class SqliteStore : IDisposable
         return new CommitReport(accepted, rejections.Count, propagated, rejections);
     }
 
+    public HashSet<string> GetTranslatedHashes(IEnumerable<string> hashes)
+    {
+        var result = new HashSet<string>(StringComparer.Ordinal);
+        var distinct = hashes.Where(h => !string.IsNullOrWhiteSpace(h)).Distinct(StringComparer.Ordinal).ToList();
+        if (distinct.Count == 0)
+            return result;
+
+        for (int i = 0; i < distinct.Count; i += 500)
+        {
+            var batch = distinct.Skip(i).Take(500).ToList();
+            using var cmd = _conn.CreateCommand();
+            var paramNames = new List<string>(batch.Count);
+            for (int j = 0; j < batch.Count; j++)
+            {
+                string pName = $"@h{j}";
+                paramNames.Add(pName);
+                cmd.Parameters.AddWithValue(pName, batch[j]);
+            }
+            cmd.CommandText = $"SELECT text_hash FROM texts WHERE stage >= {(int)TextStage.Translated} AND text_hash IN ({string.Join(",", paramNames)});";
+            using var reader = cmd.ExecuteReader();
+            while (reader.Read())
+            {
+                result.Add(reader.GetString(0));
+            }
+        }
+
+        return result;
+    }
+
     public int ExportOverlayPack(string outPath)
     {
         using var cmd = _conn.CreateCommand();

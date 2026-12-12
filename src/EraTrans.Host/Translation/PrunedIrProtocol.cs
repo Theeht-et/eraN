@@ -3,6 +3,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using EraTrans.Core.Models;
+using EraTrans.Core.Text;
 using EraTrans.Store;
 
 namespace EraTrans.Host.Translation;
@@ -49,9 +50,6 @@ public sealed partial class PrunedIrProtocol
         "PRINT", "PRINTFORM", "PRINTS", "PRINTV", "PRINTK", "PRINTD", "PRINTFORMK", "PRINTFORMD",
         "PRINTSINGLE", "PRINTSINGLEFORM"
     };
-
-    [GeneratedRegex(@"%[^%\r\n]+%|\{[^}\r\n]+\}|\\@[^@\r\n]+\\@")]
-    private static partial Regex PlaceholderTokenRegex();
 
     [GeneratedRegex(@"<(/?)([a-zA-Z0-9_]+)([^>]*)>")]
     private static partial Regex HtmlTagRegex();
@@ -221,7 +219,7 @@ public sealed partial class PrunedIrProtocol
         );
     }
 
-    public object CommitIr(SqliteStore store, string aiJson, string mapJson)
+    public object CommitIr(SqliteStore store, string aiJson, string mapJson, bool allowPartial = false)
     {
         var aiDict = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(aiJson, JsonOpts)
             ?? throw new InvalidOperationException("Failed to parse AI JSON object.");
@@ -230,11 +228,18 @@ public sealed partial class PrunedIrProtocol
 
         var validCommits = new List<AgentCommitItem>();
         var linterIssues = new List<IrLinterIssue>();
+        HashSet<string>? alreadyTranslated = null;
 
         foreach (var (sid, meta) in mapDict)
         {
             if (!aiDict.TryGetValue(sid, out var valEl))
             {
+                if (allowPartial)
+                    continue;
+                alreadyTranslated ??= store.GetTranslatedHashes(mapDict.Values.Select(m => m.Hash));
+                if (alreadyTranslated.Contains(meta.Hash))
+                    continue;
+
                 linterIssues.Add(new IrLinterIssue(sid, meta.Hash, meta.Original, "", $"Missing translation for id [{sid}]"));
                 continue;
             }
@@ -274,12 +279,12 @@ public sealed partial class PrunedIrProtocol
         if (string.IsNullOrWhiteSpace(translation))
             return "Empty translation.";
 
-        // 1. Placeholder invariance (%...%, {...}, \@...\@)
-        var origTokens = PlaceholderTokenRegex().Matches(original).Select(m => m.Value).OrderBy(x => x, StringComparer.Ordinal).ToList();
-        var trTokens = PlaceholderTokenRegex().Matches(translation).Select(m => m.Value).OrderBy(x => x, StringComparer.Ordinal).ToList();
-        if (!origTokens.SequenceEqual(trTokens, StringComparer.Ordinal))
+        // 1. Placeholder signature invariance (%...%, {...}, normalized \@cond?nested#nested\@)
+        string origSig = EraTextUtils.ExtractPlaceholderSignature(original);
+        string trSig = EraTextUtils.ExtractPlaceholderSignature(translation);
+        if (!string.Equals(origSig, trSig, StringComparison.Ordinal))
         {
-            return $"Placeholder mismatch: expected [{string.Join(", ", origTokens)}], got [{string.Join(", ", trTokens)}]";
+            return $"Placeholder mismatch: expected [{origSig}], got [{trSig}]";
         }
 
         // 2. Balanced \@...\@ ternary check
