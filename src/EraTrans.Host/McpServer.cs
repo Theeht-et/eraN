@@ -2,6 +2,7 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using EraTrans.Core.Models;
+using EraTrans.Core.Validation;
 using EraTrans.Emuera;
 using EraTrans.Store;
 
@@ -113,6 +114,7 @@ public sealed class McpServer
                 "eratrans_export" => CallExport(args),
                 "eratrans_apply" => CallApply(args),
                 "eratrans_verify" => CallVerify(args),
+                "eratrans_lint" => CallLint(args),
                 "eratrans_glossary_list" => CallGlossaryList(args),
                 "eratrans_glossary_upsert" => CallGlossaryUpsert(args),
                 _ => throw new ArgumentException($"Unknown tool: {toolName}")
@@ -231,8 +233,9 @@ public sealed class McpServer
             occurrences,
             new WriteBackOptions(preserveCsvIds, injectDisplayNames),
             glossary);
+        var lintReport = store.LintTranslations(maxIssues: 50);
         EmueraVerifyReport? verifyReport = verify ? new EmueraVerifier().Verify(outDir) : null;
-        return new { ok = true, dbPath, report, verifyReport };
+        return new { ok = lintReport.ErrorCount == 0, dbPath, report, lintReport, verifyReport };
     }
 
     private object CallVerify(JsonObject args)
@@ -246,6 +249,17 @@ public sealed class McpServer
         int? newLevel2 = baseline != null ? report.Level2Count - baseline.Level2Count : null;
         int? newLevel3 = baseline != null ? report.Level3Count - baseline.Level3Count : null;
         return new { ok = report.Success, report, baseline, newLevel2, newLevel3 };
+    }
+
+    private object CallLint(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        int maxPrintCWidth = args["maxPrintCWidth"]?.GetValue<int>() ?? TranslationLinter.DefaultMaxPrintCWidth;
+        int limit = args["limit"]?.GetValue<int>() ?? 200;
+
+        using var store = new SqliteStore(dbPath);
+        var report = store.LintTranslations(maxPrintCWidth, limit);
+        return new { ok = report.ErrorCount == 0, dbPath, report };
     }
 
     private object CallGlossaryList(JsonObject args)
@@ -402,6 +416,21 @@ public sealed class McpServer
                     baselineDir = new { type = "string", description = "Optional original game directory for baseline diff." }
                 },
                 required = new[] { "gameDir" }
+            }
+        },
+        new
+        {
+            name = "eratrans_lint",
+            description = "Run static format integrity (unclosed %, {, \\@, raw newlines) and command-aware East Asian display width lint (PRINTC overflow) on translated entries.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "SQLite DB path." },
+                    maxPrintCWidth = new { type = "integer", description = "Max static display width for fixed-column PRINTC commands (default 28)." },
+                    limit = new { type = "integer", description = "Max issues returned (default 200)." }
+                }
             }
         },
         new
