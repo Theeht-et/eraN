@@ -5,6 +5,5 @@
   <ItemGroup>
     <PackageReference Include="Microsoft.Data.Sqlite" Version="10.0.0" />
     <ProjectReference Include="..\EraTrans.Core\EraTrans.Core.csproj" />
-    <ProjectReference Include="..\EraTrans.Emuera\EraTrans.Emuera.csproj" />
   </ItemGroup>
 </Project>

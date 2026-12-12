@@ -157,6 +157,7 @@ public sealed class AstAndStoreTests
         string csvDir = Path.Combine(root, "CSV");
         string charaDir = Path.Combine(csvDir, "Chara");
         Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
         Directory.CreateDirectory(charaDir);
 
         File.WriteAllText(Path.Combine(csvDir, "Abl.csv"), """
@@ -287,7 +288,7 @@ public sealed class AstAndStoreTests
 
             // 3. tools/list
             var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
-            Assert.Equal(12, listResp["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(14, listResp["result"]!["tools"]!.AsArray().Count);
 
             // 4. eratrans_init
             string callInit = JsonSerializer.Serialize(new
@@ -682,6 +683,83 @@ public sealed class AstAndStoreTests
         {
             if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
             if (Directory.Exists(outDir)) Directory.Delete(outDir, recursive: true);
+        }
+    }
+
+    [Fact]
+    public void McpServer_NextIrAndCommitIr_AndDiagnosticsInInit()
+    {
+        string root = Path.Combine(Path.GetTempPath(), $"era_mcp_ir_{Guid.NewGuid():N}");
+        string erbDir = Path.Combine(root, "ERB");
+        string csvDir = Path.Combine(root, "CSV");
+        string dbPath = Path.Combine(root, "eratrans.db");
+        Directory.CreateDirectory(erbDir);
+        Directory.CreateDirectory(csvDir);
+
+        File.WriteAllText(Path.Combine(csvDir, "GameBase.csv"), "タイトル,テストゲーム\n");
+        File.WriteAllText(Path.Combine(erbDir, "MAIN.ERB"), """
+            @SYSTEM_TITLE
+            PRINTL タイトル画面へようこそ
+            PRINTL %CALLNAME:MASTER%の冒険
+            """);
+
+        try
+        {
+            var server = new McpServer(dbPath);
+
+            // 1. eratrans_init includes diagnostics
+            string callInit = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 1,
+                method = "tools/call",
+                @params = new { name = "eratrans_init", arguments = new { gameDir = root, dbPath } }
+            });
+            var rInit = JsonNode.Parse(server.ProcessLine(callInit)!)!;
+            var initPayload = JsonNode.Parse(rInit["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            Assert.True(initPayload["ok"]!.GetValue<bool>());
+            Assert.NotNull(initPayload["diagnostics"]);
+
+            // 2. eratrans_next_ir
+            string callNextIr = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 2,
+                method = "tools/call",
+                @params = new { name = "eratrans_next_ir", arguments = new { dbPath, tier = "L1_CoreSkeleton" } }
+            });
+            var rNextIr = JsonNode.Parse(server.ProcessLine(callNextIr)!)!;
+            var nextPayload = JsonNode.Parse(rNextIr["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            Assert.True(nextPayload["ok"]!.GetValue<bool>());
+            var payload = nextPayload["payload"]!;
+            var idMap = payload["IdMap"]!.AsObject();
+            Assert.True(idMap.Count >= 1);
+
+            // 3. eratrans_commit_ir
+            var translations = new JsonObject();
+            foreach (var kv in idMap)
+            {
+                string orig = kv.Value!["Original"]!.GetValue<string>();
+                translations[kv.Key] = orig == "テストゲーム" ? "测试游戏"
+                    : orig == "タイトル画面へようこそ" ? "欢迎来到标题界面"
+                    : "%CALLNAME:MASTER%的冒险";
+            }
+
+            string callCommitIr = JsonSerializer.Serialize(new
+            {
+                jsonrpc = "2.0",
+                id = 3,
+                method = "tools/call",
+                @params = new { name = "eratrans_commit_ir", arguments = new { dbPath, translations, idMap } }
+            });
+            var rCommitIr = JsonNode.Parse(server.ProcessLine(callCommitIr)!)!;
+            var commitPayload = JsonNode.Parse(rCommitIr["result"]!["content"]![0]!["text"]!.GetValue<string>())!;
+            Assert.True(commitPayload["ok"]!.GetValue<bool>());
+            Assert.Equal(idMap.Count, commitPayload["acceptedCount"]!.GetValue<int>());
+        }
+        finally
+        {
+            if (Directory.Exists(root)) Directory.Delete(root, recursive: true);
         }
     }
 }

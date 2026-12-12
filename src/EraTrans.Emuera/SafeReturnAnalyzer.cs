@@ -21,21 +21,7 @@ internal static partial class SafeReturnAnalyzer
         @"^#DIMS\s+(?:DYNAMIC\s+)?([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)",
         RegexOptions.IgnoreCase | RegexOptions.Compiled);
 
-    private static readonly Regex AssignStmtRegex = new(
-        @"^([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef:]+)\s*('=|\+=|=)\s*(.+)$",
-        RegexOptions.Compiled);
 
-    private static readonly Regex KeySinkRegex = new(
-        @"\b(?:GETNUM|FINDELEMENT|CSVNAME|CSVCALLNAME|CSVABL|CSVTALENT|CSVBASE|CSVEXP|CSVMARK|CSVCSTR|DT_CREATE|DT_COLUMN_ADD|DT_CELL_GET|DT_CELL_GETS|DT_CELL_SET|DT_SELECT|MAP_CREATE|MAP_GET|MAP_HAS|MAP_SET|XML_DOCUMENT|XML_GET|XML_SET|STRFIND|STRCOUNT|GROUPMATCH|THROW)\b",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex ColonKeyVarRegex = new(
-        @"\b(?:ABL|EXP|TALENT|CFLAG|FLAG|TFLAG|BASE|MAXBASE|PALAM|JUEL|MARK|SOURCE|EQUIP|TEQUIP|STAIN|ITEM|STR|TSTR|CSTR|RELATION)\s*:",
-        RegexOptions.IgnoreCase | RegexOptions.Compiled);
-
-    private static readonly Regex QuotedCompareRegex = new(
-        @"(?:==|!=)\s*""[^""]*""|""[^""]*""\s*(?:==|!=)",
-        RegexOptions.Compiled);
 
     private static readonly HashSet<FunctionCode> ControlKeyCodes =
     [
@@ -107,9 +93,10 @@ internal static partial class SafeReturnAnalyzer
 
                 bool isReturnf = instr.FunctionCode == FunctionCode.RETURNF;
                 bool isUnsafeStmt = ControlKeyCodes.Contains(instr.FunctionCode)
-                    || KeySinkRegex.IsMatch(raw)
-                    || ColonKeyVarRegex.IsMatch(raw)
-                    || QuotedCompareRegex.IsMatch(raw);
+                    || EraSafetyRules.KeySinkFuncRegex.IsMatch(raw)
+                    || EraSafetyRules.StringMatchKeyFuncRegex.IsMatch(raw)
+                    || EraSafetyRules.ColonKeyVarRegex.IsMatch(raw)
+                    || EraSafetyRules.QuotedCompareRegex.IsMatch(raw);
 
                 foreach (string callee in calledFuncs)
                 {
@@ -129,7 +116,7 @@ internal static partial class SafeReturnAnalyzer
                     {
                         // Conservatively mark assignments to non-UI / unknown variables as unsafe
                         // unless inside a string function assigning to a local variable
-                        if (!callerIsStringFunc || !AssignStmtRegex.IsMatch(raw))
+                        if (!callerIsStringFunc || !EraSafetyRules.SimpleAssignRegex.IsMatch(raw))
                             hasUnsafeSink.Add(callee);
                         else
                             returnPropEdges.Add((fn, callee));
@@ -220,25 +207,26 @@ internal static partial class SafeReturnAnalyzer
         foreach (var (instr, _, rawLine) in lines)
         {
             if (instr == null) continue;
-            string trimmed = StripInlineComment(rawLine).Trim();
+            string trimmed = EraSafetyRules.StripInlineComment(rawLine).Trim();
             if (string.IsNullOrEmpty(trimmed)) continue;
 
             if (instr.FunctionCode == FunctionCode.RETURNF)
             {
                 foreach (string v in localVars)
                 {
-                    if (ContainsIdentifier(trimmed, v))
+                    if (EraSafetyRules.ContainsIdentifier(trimmed, v))
                         returnedVars.Add(v);
                 }
             }
             else if (ControlKeyCodes.Contains(instr.FunctionCode)
-                || KeySinkRegex.IsMatch(trimmed)
-                || ColonKeyVarRegex.IsMatch(trimmed)
-                || QuotedCompareRegex.IsMatch(trimmed))
+                || EraSafetyRules.KeySinkFuncRegex.IsMatch(trimmed)
+                || EraSafetyRules.StringMatchKeyFuncRegex.IsMatch(trimmed)
+                || EraSafetyRules.ColonKeyVarRegex.IsMatch(trimmed)
+                || EraSafetyRules.QuotedCompareRegex.IsMatch(trimmed))
             {
                 foreach (string v in localVars)
                 {
-                    if (ContainsIdentifier(trimmed, v))
+                    if (EraSafetyRules.ContainsIdentifier(trimmed, v))
                         unsafeVars.Add(v);
                 }
             }
@@ -264,17 +252,17 @@ internal static partial class SafeReturnAnalyzer
 
             if (safeReturnedVars.Count == 0) continue;
 
-            string codeOnly = StripInlineComment(rawLine);
+            string codeOnly = EraSafetyRules.StripInlineComment(rawLine);
             string trimmed = codeOnly.TrimStart();
             int leading = codeOnly.Length - trimmed.Length;
-            var am = AssignStmtRegex.Match(trimmed);
+            var am = EraSafetyRules.SimpleAssignRegex.Match(trimmed);
             if (!am.Success) continue;
 
-            string lhs = am.Groups[1].Value.Trim();
+            string lhs = am.Groups["lhs"].Value.Trim();
             if (!safeReturnedVars.Contains(lhs)) continue;
 
-            string op = am.Groups[2].Value;
-            Group rhsGroup = am.Groups[3];
+            string op = am.Groups["op"].Value;
+            Group rhsGroup = am.Groups["rhs"];
             string rhsRaw = rhsGroup.Value;
             int rhsBaseOffset = leading + rhsGroup.Index;
             string rhsTrimmed = rhsRaw.Trim();
@@ -300,7 +288,7 @@ internal static partial class SafeReturnAnalyzer
     private static List<ReturnTextSpan> ExtractQuotedSpansAfterKeyword(string rawLine, string keyword, string commandKind)
     {
         var list = new List<ReturnTextSpan>();
-        string codeOnly = StripInlineComment(rawLine);
+        string codeOnly = EraSafetyRules.StripInlineComment(rawLine);
         int leading = 0;
         while (leading < codeOnly.Length && char.IsWhiteSpace(codeOnly[leading])) leading++;
 
@@ -345,29 +333,5 @@ internal static partial class SafeReturnAnalyzer
         return false;
     }
 
-    private static string StripInlineComment(string line)
-    {
-        bool inQuotes = false;
-        for (int i = 0; i < line.Length; i++)
-        {
-            char c = line[i];
-            if (c == '"' && (i == 0 || line[i - 1] != '\\')) inQuotes = !inQuotes;
-            else if (c == ';' && !inQuotes) return line[..i];
-        }
-        return line;
-    }
 
-    private static bool ContainsIdentifier(string expr, string ident)
-    {
-        int idx = expr.IndexOf(ident, StringComparison.OrdinalIgnoreCase);
-        while (idx >= 0)
-        {
-            bool leftOk = idx == 0 || !(char.IsLetterOrDigit(expr[idx - 1]) || expr[idx - 1] == '_');
-            int end = idx + ident.Length;
-            bool rightOk = end == expr.Length || !(char.IsLetterOrDigit(expr[end]) || expr[end] == '_');
-            if (leftOk && rightOk) return true;
-            idx = expr.IndexOf(ident, idx + 1, StringComparison.OrdinalIgnoreCase);
-        }
-        return false;
-    }
 }

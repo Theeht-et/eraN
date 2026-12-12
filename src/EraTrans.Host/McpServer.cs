@@ -3,6 +3,7 @@ using System.Text.Json;
 using System.Text.Json.Nodes;
 using EraTrans.Core.Models;
 using EraTrans.Core.Validation;
+using EraTrans.Host.Translation;
 using EraTrans.Emuera;
 using EraTrans.Store;
 using MinorShift.Emuera.Headless;
@@ -112,6 +113,8 @@ public sealed class McpServer
                 "eratrans_stats" => CallStats(args),
                 "eratrans_next" => CallNext(args),
                 "eratrans_commit" => CallCommit(args),
+                "eratrans_next_ir" => CallNextIr(args),
+                "eratrans_commit_ir" => CallCommitIr(args),
                 "eratrans_export" => CallExport(args),
                 "eratrans_apply" => CallApply(args),
                 "eratrans_verify" => CallVerify(args),
@@ -162,6 +165,7 @@ public sealed class McpServer
             dbPath,
             functionCount = bundle.Functions.Count,
             occurrenceCount = bundle.Items.Count,
+            diagnostics = bundle.Diagnostics,
             stats
         };
     }
@@ -202,6 +206,40 @@ public sealed class McpServer
         using var store = new SqliteStore(dbPath);
         var report = store.CommitTranslations(items, strict);
         return new { ok = report.RejectedCount == 0, report };
+    }
+
+    private object CallNextIr(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        string? tierStr = args["tier"]?.GetValue<string>();
+        var tier = Enum.TryParse<TranslationTier>(tierStr, true, out var parsed)
+            ? parsed
+            : TranslationTier.L1_CoreSkeleton;
+        int maxChars = args["maxChars"]?.GetValue<int>() ?? 3500;
+        int maxEntries = args["maxEntries"]?.GetValue<int>() ?? 80;
+
+        using var store = new SqliteStore(dbPath);
+        var payload = new PrunedIrProtocol().BuildNextIr(store, tier, maxChars, maxEntries);
+        return new { ok = true, payload };
+    }
+
+    private object CallCommitIr(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        var translationsNode = args["translations"] ?? args["aiJson"]
+            ?? throw new ArgumentException("Missing required argument: translations");
+        var idMapNode = args["idMap"] ?? args["mapJson"]
+            ?? throw new ArgumentException("Missing required argument: idMap");
+
+        string aiJson = translationsNode is JsonValue tv && tv.TryGetValue<string>(out string? trStr)
+            ? trStr
+            : translationsNode.ToJsonString();
+        string mapJson = idMapNode is JsonValue mv && mv.TryGetValue<string>(out string? mapStr)
+            ? mapStr
+            : idMapNode.ToJsonString();
+
+        using var store = new SqliteStore(dbPath);
+        return new PrunedIrProtocol().CommitIr(store, aiJson, mapJson);
     }
 
     private object CallExport(JsonObject args)
@@ -431,6 +469,38 @@ public sealed class McpServer
                     }
                 },
                 required = new[] { "items" }
+            }
+        },
+        new
+        {
+            name = "eratrans_next_ir",
+            description = "Fetch the next pending translation chunk in token-saving Pruned-IR format (short IDs S001/S002, branch diff, inline [CONCAT_GROUP], mini-glossary) along with IdMap.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    tier = new { type = "string", description = "TranslationTier (L1_CoreSkeleton, L2_ReachableGameplay, L3_BulkContentAndKojo)." },
+                    maxChars = new { type = "integer", description = "Maximum Japanese characters per chunk (default 3500)." },
+                    maxEntries = new { type = "integer", description = "Maximum unique entries per chunk (default 80)." }
+                }
+            }
+        },
+        new
+        {
+            name = "eratrans_commit_ir",
+            description = "Commit Pruned-IR translations ({S001: \"...\"}) using the IdMap returned by eratrans_next_ir, running Emuera Linter (placeholders, \\@...\\@ balance, HTML_PRINT attributes) before SQLite strict commit.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "Optional path to eratrans.db." },
+                    translations = new { type = "object", description = "JSON object (or JSON string) mapping short IDs like S001 to translated strings." },
+                    idMap = new { type = "object", description = "IdMap object (or JSON string) returned by eratrans_next_ir." }
+                },
+                required = new[] { "translations", "idMap" }
             }
         },
         new

@@ -1,8 +1,8 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using EraTrans.Core.Models;
+using EraTrans.Core.Text;
 using EraTrans.Core.Validation;
-using EraTrans.Emuera;
 using Microsoft.Data.Sqlite;
 
 namespace EraTrans.Store;
@@ -366,7 +366,7 @@ public sealed class SqliteStore : IDisposable
 
             if (strict)
             {
-                string actualSig = AstExtractor.ExtractPlaceholderSignature(item.Translation);
+                string actualSig = EraTextUtils.ExtractPlaceholderSignature(item.Translation);
                 if (!string.Equals(expectedSig, actualSig, StringComparison.Ordinal))
                 {
                     rejections.Add(new CommitRejection(item.Hash, $"Placeholder mismatch: expected [{expectedSig}], got [{actualSig}]"));
