@@ -47,7 +47,13 @@ public static class EraLineSpanScanner
         if (!string.IsNullOrEmpty(keyword) &&
             rawLine.AsSpan(leading).StartsWith(keyword, StringComparison.OrdinalIgnoreCase))
         {
-            start = leading + keyword.Length;
+            int afterKeyword = leading + keyword.Length;
+            if (afterKeyword == rawLine.Length ||
+                char.IsWhiteSpace(rawLine[afterKeyword]) ||
+                rawLine[afterKeyword] == ',')
+            {
+                start = afterKeyword;
+            }
         }
 
         while (start < rawLine.Length && char.IsWhiteSpace(rawLine[start]))
@@ -168,8 +174,8 @@ public static class EraLineSpanScanner
                     i = closeIdx >= 0 ? closeIdx : effectiveEnd - 1;
                     continue;
                 }
-                if (ch == '(') parenDepth++;
-                else if (ch == ')' && parenDepth > 0) parenDepth--;
+                if (ch is '(' or '[' or '{') parenDepth++;
+                else if (ch is ')' or ']' or '}' && parenDepth > 0) parenDepth--;
             }
 
             if (atEnd || (parenDepth == 0 && ch == ','))
@@ -344,69 +350,162 @@ public static class EraLineSpanScanner
 
     private static int FindClosingQuote(string s, int startAfterOpenQuote, int end, bool isFormString)
     {
-        bool inPercentExpr = false;
-        bool inBraceExpr = false;
-        bool inInnerQuote = false;
-
         for (int i = startAfterOpenQuote; i < end; i++)
         {
             char c = s[i];
 
-            if (isFormString && (inPercentExpr || inBraceExpr))
+            if (isFormString)
             {
-                if (inInnerQuote)
+                if (c == '\\' && i + 1 < end)
                 {
-                    if (c == '\\' && i + 1 < end)
+                    if (s[i + 1] == '@' && TrySkipConditionalForm(s, i, end, out int condEnd))
                     {
-                        i++;
+                        i = condEnd - 1;
                         continue;
                     }
-                    if (c == '"')
-                    {
-                        inInnerQuote = false;
-                    }
+                    i++;
                     continue;
                 }
-
-                if (c == '"')
+                if (c == '%')
                 {
-                    inInnerQuote = true;
+                    int closePercent = SkipFormInterpolation(s, i + 1, end, '%');
+                    if (closePercent < 0)
+                        return -1;
+                    i = closePercent;
                     continue;
                 }
-                if (inPercentExpr && c == '%')
+                if (c == '{')
                 {
-                    inPercentExpr = false;
+                    int closeBrace = SkipFormInterpolation(s, i + 1, end, '}');
+                    if (closeBrace < 0)
+                        return -1;
+                    i = closeBrace;
                     continue;
                 }
-                if (inBraceExpr && c == '}')
-                {
-                    inBraceExpr = false;
-                    continue;
-                }
-                continue;
             }
-
-            if (c == '\\' && i + 1 < end)
+            else if (c == '\\' && i + 1 < end)
             {
                 i++;
                 continue;
             }
 
-            if (isFormString)
-            {
-                if (c == '%')
-                {
-                    inPercentExpr = true;
-                    continue;
-                }
-                if (c == '{')
-                {
-                    inBraceExpr = true;
-                    continue;
-                }
-            }
-
             if (c == '"')
+                return i;
+        }
+        return -1;
+    }
+
+    private static int SkipFormInterpolation(string s, int startAfterOpen, int end, char closeChar)
+    {
+        for (int i = startAfterOpen; i < end; i++)
+        {
+            char c = s[i];
+            if (c == '@' && i + 1 < end && s[i + 1] == '"')
+            {
+                int closeIdx = FindClosingQuote(s, i + 2, end, isFormString: true);
+                if (closeIdx < 0)
+                    return -1;
+                i = closeIdx;
+                continue;
+            }
+            if (c == '"')
+            {
+                int closeIdx = FindClosingQuote(s, i + 1, end, isFormString: false);
+                if (closeIdx < 0)
+                    return -1;
+                i = closeIdx;
+                continue;
+            }
+            if (c == '\\' && i + 1 < end)
+            {
+                if (s[i + 1] == '@' && TrySkipConditionalForm(s, i, end, out int condEnd))
+                {
+                    i = condEnd - 1;
+                    continue;
+                }
+                i++;
+                continue;
+            }
+            if (c == closeChar)
+                return i;
+        }
+        return -1;
+    }
+
+    private static bool TrySkipConditionalForm(string s, int start, int end, out int condEnd)
+    {
+        condEnd = start;
+        int qIdx = FindQuestionInFormCondition(s, start + 2, end);
+        if (qIdx < 0)
+            return false;
+
+        for (int i = qIdx + 1; i < end; i++)
+        {
+            char c = s[i];
+            if (c == '\\' && i + 1 < end)
+            {
+                if (s[i + 1] == '@')
+                {
+                    if (TrySkipConditionalForm(s, i, end, out int nestedEnd))
+                    {
+                        i = nestedEnd - 1;
+                        continue;
+                    }
+                    condEnd = i + 2;
+                    return true;
+                }
+                i++;
+                continue;
+            }
+            if (c == '%')
+            {
+                int closePercent = SkipFormInterpolation(s, i + 1, end, '%');
+                if (closePercent >= 0)
+                    i = closePercent;
+                continue;
+            }
+            if (c == '{')
+            {
+                int closeBrace = SkipFormInterpolation(s, i + 1, end, '}');
+                if (closeBrace >= 0)
+                    i = closeBrace;
+                continue;
+            }
+        }
+        return false;
+    }
+
+    private static int FindQuestionInFormCondition(string s, int start, int end)
+    {
+        for (int i = start; i < end; i++)
+        {
+            char c = s[i];
+            if (c == '@' && i + 1 < end && s[i + 1] == '"')
+            {
+                int closeIdx = FindClosingQuote(s, i + 2, end, isFormString: true);
+                if (closeIdx < 0)
+                    return -1;
+                i = closeIdx;
+                continue;
+            }
+            if (c == '"')
+            {
+                int closeIdx = FindClosingQuote(s, i + 1, end, isFormString: false);
+                if (closeIdx < 0)
+                    return -1;
+                i = closeIdx;
+                continue;
+            }
+            if (c == '\\' && i + 1 < end)
+            {
+                if (s[i + 1] == '@')
+                    return -1;
+                i++;
+                continue;
+            }
+            if (c == '#')
+                return -1;
+            if (c == '?')
                 return i;
         }
         return -1;

@@ -67,6 +67,12 @@ public static class TranslationLinter
             ? EraHtmlParser.ExtractPlainText(text)
             : text;
         string stripped = EraFormParser.ExtractStaticText(target);
+        if (string.IsNullOrWhiteSpace(commandKind) ||
+            IsFormLikeCommand(commandKind) ||
+            commandKind.StartsWith("HTML_PRINT", StringComparison.OrdinalIgnoreCase))
+        {
+            stripped = EraFormParser.UnescapeStaticText(stripped);
+        }
         return EraDisplayWidth.GetWidth(stripped);
     }
 

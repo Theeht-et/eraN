@@ -122,4 +122,37 @@ public sealed class EraHtmlAndCsvSpanTests
             if (Directory.Exists(outDir)) Directory.Delete(outDir, recursive: true);
         }
     }
+
+    [Fact]
+    public void EraHtmlParser_Ignores_ComparisonOperators_In_Ternary_Condition()
+    {
+        string text = @"結果：\@ A < B ? x # y \@ > z";
+        var parsed = EraHtmlParser.Parse(text);
+        Assert.False(parsed.HasStructureError);
+        Assert.False(parsed.HasHtmlTags);
+        Assert.Equal(text, EraHtmlParser.ExtractPlainText(text));
+
+        string branchHtml = @"\@ A < B ? <font color='#FF0000'>はい</font> # いいえ \@";
+        var branchParsed = EraHtmlParser.Parse(branchHtml);
+        Assert.False(branchParsed.HasStructureError);
+        Assert.Equal(["<font color=#FF0000>", "</font>"], EraHtmlParser.ExtractStructureSignature(branchHtml));
+    }
+
+    [Fact]
+    public void EraHtmlParser_Handles_Unquoted_Percent_With_Inner_Quotes_And_Decodes_Entities_Width()
+    {
+        string html = @"<button value=%FUNC(""50%>"")%>go</button>";
+        var parsed = EraHtmlParser.Parse(html);
+        Assert.False(parsed.HasStructureError);
+        Assert.Equal("go", EraHtmlParser.ExtractPlainText(html));
+
+        string braceHtml = @"<button value={FUNC(""50%>"", x % 2)}>go</button>";
+        var braceParsed = EraHtmlParser.Parse(braceHtml);
+        Assert.False(braceParsed.HasStructureError);
+        Assert.Equal("go", EraHtmlParser.ExtractPlainText(braceHtml));
+
+        string entities = @"<font color='#123456'>&lt;100&gt; &amp; &quot;OK&quot;</font>";
+        Assert.Equal("<100> & \"OK\"", EraHtmlParser.ExtractPlainText(entities));
+        Assert.Equal(12, TranslationLinter.GetStaticDisplayWidth(entities, "HTML_PRINT"));
+    }
 }
