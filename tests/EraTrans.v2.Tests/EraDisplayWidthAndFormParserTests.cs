@@ -155,4 +155,87 @@ public sealed class EraDisplayWidthAndFormParserTests
         Assert.Equal("▶血 ", adjusted2);
         Assert.Equal(0, consumed2);
     }
+
+    [Fact]
+    public void EraFormParser_Handles_Sequential_Ternaries_With_Question_Mark_Between_Them()
+    {
+        string orig = @"\@ A ? 1 # 2 \@ 元気? \@ B ? 3 # 4 \@";
+        string trans = @"\@ A ? 1 # 2 \@ 还好吗? \@ B ? 3 # 4 \@";
+
+        var parsed = EraFormParser.Parse(orig);
+        Assert.False(parsed.HasAnyFormatDefect);
+        Assert.Equal(3, parsed.Segments.Count);
+        Assert.Equal(FormSegmentKind.Conditional, parsed.Segments[0].Kind);
+        Assert.Equal(" 元気? ", parsed.Segments[1].RawText);
+        Assert.Equal(FormSegmentKind.Conditional, parsed.Segments[2].Kind);
+
+        Assert.Empty(TranslationLinter.ValidateFormat(orig, trans, "PRINTFORML"));
+    }
+
+    [Fact]
+    public void EraFormParser_Handles_Odd_DoubleQuote_Inside_Ternary_Branch_Text()
+    {
+        string orig = @"\@ FLAG:0 ? セリフ"" # 別れ \@";
+        string trans = @"\@ FLAG:0 ? 台词"" # 告别 \@";
+
+        var parsed = EraFormParser.Parse(orig);
+        Assert.False(parsed.HasAnyFormatDefect);
+        var cond = Assert.Single(parsed.Segments, s => s.Kind == FormSegmentKind.Conditional);
+        Assert.Equal("FLAG:0", cond.Condition);
+        Assert.Equal(@" セリフ"" ", cond.ThenSegments![0].RawText);
+        Assert.Equal(" 別れ ", cond.ElseSegments![0].RawText);
+
+        Assert.Empty(TranslationLinter.ValidateFormat(orig, trans, "PRINTFORML"));
+    }
+
+    [Fact]
+    public void TranslationLinter_GetStaticDisplayWidth_Unescapes_Form_Escapes()
+    {
+        // FORM 字符串中的 \% 实际渲染为 % (宽度 1)，而非 \% (宽度 2)
+        Assert.Equal(3, TranslationLinter.GetStaticDisplayWidth(@"50\%", "PRINTFORML"));
+        // 非 FORM 命令中的 \ 是字面量
+        Assert.Equal(4, TranslationLinter.GetStaticDisplayWidth(@"50\%", "PRINTL"));
+    }
+
+    [Fact]
+    public void SqliteStore_CommitTranslations_Allows_NonForm_PrintL_With_Literal_Percent()
+    {
+        string dbPath = Path.Combine(Path.GetTempPath(), $"eratrans_nonform_{Guid.NewGuid():N}.db");
+        try
+        {
+            using var store = new EraTrans.Store.SqliteStore(dbPath);
+            string orig = "確率50%で成功（100%保証なし）";
+            string trans = "概率50%成功（无100%保证）";
+            var bundle = new EraTrans.Core.Models.ExtractionBundle(
+                Functions: [new EraTrans.Core.Models.ExtractedFunction("TEST_FUNC", "ERB/TEST.ERB", true, EraTrans.Core.Models.TranslationTier.L1_CoreSkeleton, 10)],
+                Items:
+                [
+                    new EraTrans.Core.Models.ExtractedItem(
+                        TextHash: "hash_printl_pct",
+                        Original: orig,
+                        Tier: EraTrans.Core.Models.TranslationTier.L1_CoreSkeleton,
+                        Stage: EraTrans.Core.Models.TextStage.Pending,
+                        PlaceholderSig: EraTextUtils.ExtractPlaceholderSignature(orig),
+                        RelFile: "ERB/TEST.ERB",
+                        FuncName: "TEST_FUNC",
+                        LineNo: 1,
+                        SpanStart: 7,
+                        SpanEnd: 7 + orig.Length,
+                        CommandKind: "PRINTL",
+                        BranchPath: [],
+                        CsvField: null)
+                ]);
+            store.SaveExtraction(bundle);
+
+            var result = store.CommitTranslations(
+                [new EraTrans.Core.Models.AgentCommitItem("hash_printl_pct", trans)],
+                strict: true);
+            Assert.Equal(1, result.AcceptedCount);
+            Assert.Equal(0, result.RejectedCount);
+        }
+        finally
+        {
+            if (File.Exists(dbPath)) File.Delete(dbPath);
+        }
+    }
 }

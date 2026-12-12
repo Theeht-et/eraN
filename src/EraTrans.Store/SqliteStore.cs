@@ -370,11 +370,18 @@ public sealed class SqliteStore : IDisposable
 
             if (strict)
             {
-                string actualSig = EraTextUtils.ExtractPlaceholderSignature(item.Translation);
-                if (!string.Equals(expectedSig, actualSig, StringComparison.Ordinal))
+                bool checkFormPlaceholders = TranslationLinter.IsFormLikeCommand(cmdKind)
+                    || cmdKind.Equals("PRINTBUTTON", StringComparison.OrdinalIgnoreCase)
+                    || (EraFormParser.Parse(origText).HasDynamicSegments && origText.Contains("\\@", StringComparison.Ordinal));
+
+                if (checkFormPlaceholders)
                 {
-                    rejections.Add(new CommitRejection(item.Hash, $"Placeholder mismatch: expected [{expectedSig}], got [{actualSig}]"));
-                    continue;
+                    string actualSig = EraTextUtils.ExtractPlaceholderSignature(item.Translation);
+                    if (!string.Equals(expectedSig, actualSig, StringComparison.Ordinal))
+                    {
+                        rejections.Add(new CommitRejection(item.Hash, $"Placeholder mismatch: expected [{expectedSig}], got [{actualSig}]"));
+                        continue;
+                    }
                 }
 
                 var formatIssues = TranslationLinter.ValidateFormat(origText, item.Translation, cmdKind, item.Hash);

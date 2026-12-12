@@ -149,6 +149,41 @@ public static class EraFormParser
         }
     }
 
+    private enum FormStopMode
+    {
+        EndOfRange,
+        SharpOrYenAt,
+        YenAt
+    }
+
+    /// <summary>
+    /// 将已提取的 FORM 静态文本中的常见反斜杠转义（\%、\{、\}、\@、\\）还原为实际显示字符，
+    /// 供显示宽度计算使用（不影响 ExtractStaticText / ExtractTextSpans 的源码区间语义）。
+    /// </summary>
+    public static string UnescapeStaticText(string? staticText)
+    {
+        if (string.IsNullOrEmpty(staticText) || !staticText.Contains('\\'))
+            return staticText ?? string.Empty;
+
+        var sb = new StringBuilder(staticText.Length);
+        for (int i = 0; i < staticText.Length; i++)
+        {
+            char c = staticText[i];
+            if (c == '\\' && i + 1 < staticText.Length)
+            {
+                char next = staticText[i + 1];
+                if (next is '%' or '{' or '}' or '@' or '\\')
+                {
+                    sb.Append(next);
+                    i++;
+                    continue;
+                }
+            }
+            sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
     private static List<FormSegment> ParseRange(
         string s,
         int start,
@@ -157,10 +192,34 @@ public static class EraFormParser
         ref bool unbalancedBrace,
         ref bool unclosedTernary)
     {
+        return ParseRange(
+            s,
+            start,
+            end,
+            FormStopMode.EndOfRange,
+            out _,
+            out _,
+            ref unclosedPercent,
+            ref unbalancedBrace,
+            ref unclosedTernary);
+    }
+
+    private static List<FormSegment> ParseRange(
+        string s,
+        int start,
+        int end,
+        FormStopMode stopMode,
+        out int nextPos,
+        out char stopChar,
+        ref bool unclosedPercent,
+        ref bool unbalancedBrace,
+        ref bool unclosedTernary)
+    {
         var segments = new List<FormSegment>();
         var textSb = new StringBuilder();
         int textStart = start;
         int i = start;
+        stopChar = '\0';
 
         void FlushText(int currentPos)
         {
@@ -176,41 +235,47 @@ public static class EraFormParser
         {
             char c = s[i];
 
-            // 1. 三元条件块 \@ ... \@
+            if (stopMode == FormStopMode.SharpOrYenAt && c == '#')
+            {
+                FlushText(i);
+                nextPos = i + 1;
+                stopChar = '#';
+                return segments;
+            }
+
+            // 1. 三元条件块 \@cond?then#else\@（递归下降）
             if (c == '\\' && i + 1 < end && s[i + 1] == '@')
             {
-                int closeIdx = FindMatchingTernaryClose(s, i + 2, end);
-                if (closeIdx < 0)
+                // 若处于外层三元分支内，先尝试按完整内层嵌套三元解析；
+                // 若无法形成完整内层三元（或会耗尽外层闭合符），则此 \@ 即为外层三元的闭合符。
+                if (TryParseConditional(
+                        s,
+                        i,
+                        end,
+                        out var condSegment,
+                        out int segEnd,
+                        ref unclosedPercent,
+                        ref unbalancedBrace,
+                        ref unclosedTernary))
                 {
-                    unclosedTernary = true;
-                    textSb.Append(s, i, 2);
-                    i += 2;
+                    FlushText(i);
+                    segments.Add(condSegment);
+                    i = segEnd;
+                    textStart = i;
                     continue;
                 }
 
-                FlushText(i);
-                int innerStart = i + 2;
-                int innerEnd = closeIdx;
-                var (cond, thenStart, thenEnd, elseStart, elseEnd) = SplitTernaryParts(s, innerStart, innerEnd);
-                var thenSegs = thenStart >= 0
-                    ? ParseRange(s, thenStart, thenEnd, ref unclosedPercent, ref unbalancedBrace, ref unclosedTernary)
-                    : [];
-                List<FormSegment>? elseSegs = elseStart >= 0
-                    ? ParseRange(s, elseStart, elseEnd, ref unclosedPercent, ref unbalancedBrace, ref unclosedTernary)
-                    : null;
+                if (stopMode is FormStopMode.SharpOrYenAt or FormStopMode.YenAt)
+                {
+                    FlushText(i);
+                    nextPos = i + 2;
+                    stopChar = '@';
+                    return segments;
+                }
 
-                int segEnd = closeIdx + 2;
-                segments.Add(new FormSegment(
-                    FormSegmentKind.Conditional,
-                    s[i..segEnd],
-                    i,
-                    segEnd,
-                    Condition: cond,
-                    ThenSegments: thenSegs,
-                    ElseSegments: elseSegs));
-
-                i = segEnd;
-                textStart = i;
+                unclosedTernary = true;
+                textSb.Append(s, i, 2);
+                i += 2;
                 continue;
             }
 
@@ -303,7 +368,124 @@ public static class EraFormParser
         }
 
         FlushText(end);
+        nextPos = end;
         return segments;
+    }
+
+    private static bool TryParseConditional(
+        string s,
+        int start,
+        int end,
+        out FormSegment segment,
+        out int segEnd,
+        ref bool unclosedPercent,
+        ref bool unbalancedBrace,
+        ref bool unclosedTernary)
+    {
+        segment = default!;
+        segEnd = start;
+
+        int condStart = start + 2;
+        int qIdx = FindQuestionInCondition(s, condStart, end);
+        if (qIdx < 0)
+            return false;
+
+        string cond = s[condStart..qIdx].Trim();
+
+        bool tmpPercent = unclosedPercent;
+        bool tmpBrace = unbalancedBrace;
+        bool tmpTernary = unclosedTernary;
+
+        var thenSegs = ParseRange(
+            s,
+            qIdx + 1,
+            end,
+            FormStopMode.SharpOrYenAt,
+            out int afterThen,
+            out char thenStop,
+            ref tmpPercent,
+            ref tmpBrace,
+            ref tmpTernary);
+
+        if (thenStop == '@')
+        {
+            unclosedPercent = tmpPercent;
+            unbalancedBrace = tmpBrace;
+            unclosedTernary = tmpTernary;
+            segEnd = afterThen;
+            segment = new FormSegment(
+                FormSegmentKind.Conditional,
+                s[start..segEnd],
+                start,
+                segEnd,
+                Condition: cond,
+                ThenSegments: thenSegs,
+                ElseSegments: null);
+            return true;
+        }
+
+        if (thenStop == '#')
+        {
+            var elseSegs = ParseRange(
+                s,
+                afterThen,
+                end,
+                FormStopMode.YenAt,
+                out int afterElse,
+                out char elseStop,
+                ref tmpPercent,
+                ref tmpBrace,
+                ref tmpTernary);
+
+            if (elseStop == '@')
+            {
+                unclosedPercent = tmpPercent;
+                unbalancedBrace = tmpBrace;
+                unclosedTernary = tmpTernary;
+                segEnd = afterElse;
+                segment = new FormSegment(
+                    FormSegmentKind.Conditional,
+                    s[start..segEnd],
+                    start,
+                    segEnd,
+                    Condition: cond,
+                    ThenSegments: thenSegs,
+                    ElseSegments: elseSegs);
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    private static int FindQuestionInCondition(string s, int start, int end)
+    {
+        bool inQuotes = false;
+        int parenDepth = 0;
+
+        for (int i = start; i < end; i++)
+        {
+            char c = s[i];
+            if (c == '\\' && i + 1 < end)
+            {
+                if (!inQuotes && s[i + 1] == '@')
+                    return -1;
+                i++;
+                continue;
+            }
+            if (c == '"')
+            {
+                inQuotes = !inQuotes;
+                continue;
+            }
+            if (inQuotes) continue;
+
+            if (c == '(') parenDepth++;
+            else if (c == ')' && parenDepth > 0) parenDepth--;
+            else if (c == '?' && parenDepth == 0)
+                return i;
+        }
+        return -1;
     }
 
     private static int FindClosingDelimiterRespectingQuotes(string s, int start, int end, char delimiter)
@@ -356,146 +538,6 @@ public static class EraFormParser
             }
         }
         return -1;
-    }
-
-    private static int FindMatchingTernaryClose(string s, int start, int end)
-    {
-        int depth = 1;
-        bool inQuotes = false;
-        for (int i = start; i < end; i++)
-        {
-            char c = s[i];
-            if (c == '"')
-            {
-                inQuotes = !inQuotes;
-                continue;
-            }
-            if (inQuotes) continue;
-
-            if (c == '\\' && i + 1 < end && s[i + 1] == '@')
-            {
-                // 如果遇到内层 \@...\@，在 EraBasic 里可能是嵌套三元（有 ?）或配对闭合
-                // 扫描后面是否有独立的闭合 \@：简单起见，若当前层尚未遇到 ?，内层不会开新三元；
-                // 更稳妥地按嵌套计数处理：只有前面紧跟在 ?/# 后的 \@ 才视作嵌套开启
-                bool isNestedOpen = IsTernaryNestedOpen(s, start, i);
-                if (isNestedOpen)
-                {
-                    depth++;
-                }
-                else
-                {
-                    depth--;
-                    if (depth == 0)
-                        return i;
-                }
-                i++;
-                continue;
-            }
-
-            if (c == '\\' && i + 1 < end)
-            {
-                i++;
-            }
-        }
-        return -1;
-    }
-
-    private static bool IsTernaryNestedOpen(string s, int outerInnerStart, int candidatePos)
-    {
-        // 判断 candidatePos 处的 \@ 是否位于外层三元的 then/else 分支内且自身包含成对的嵌套三元
-        // 检查从 outerInnerStart 到 candidatePos 之间是否已经出现过顶层 '?'
-        bool seenQuestion = false;
-        bool inQuotes = false;
-        for (int i = outerInnerStart; i < candidatePos; i++)
-        {
-            char c = s[i];
-            if (c == '"') inQuotes = !inQuotes;
-            else if (c == '\\' && i + 1 < candidatePos) i++;
-            else if (!inQuotes && c == '?')
-            {
-                seenQuestion = true;
-                break;
-            }
-        }
-        if (!seenQuestion) return false;
-
-        // 向前探测从 candidatePos+2 开始到下一个 \@ 之前是否出现 '?'，若先出现 '?' 且后面还有 \@，则是嵌套三元开启
-        bool qInCandidate = false;
-        inQuotes = false;
-        for (int i = candidatePos + 2; i < s.Length; i++)
-        {
-            char c = s[i];
-            if (c == '"') inQuotes = !inQuotes;
-            else if (c == '\\' && i + 1 < s.Length && s[i + 1] == '@')
-                return qInCandidate;
-            else if (c == '\\' && i + 1 < s.Length) i++;
-            else if (!inQuotes && c == '?')
-                qInCandidate = true;
-        }
-        return false;
-    }
-
-    private static (string Condition, int ThenStart, int ThenEnd, int ElseStart, int ElseEnd) SplitTernaryParts(
-        string s,
-        int start,
-        int end)
-    {
-        bool inQuotes = false;
-        int parenDepth = 0;
-        int qIdx = -1;
-
-        for (int i = start; i < end; i++)
-        {
-            char c = s[i];
-            if (c == '\\' && i + 1 < end) { i++; continue; }
-            if (c == '"') { inQuotes = !inQuotes; continue; }
-            if (inQuotes) continue;
-
-            if (c == '(') parenDepth++;
-            else if (c == ')' && parenDepth > 0) parenDepth--;
-            else if (c == '?' && parenDepth == 0)
-            {
-                qIdx = i;
-                break;
-            }
-        }
-
-        if (qIdx < 0)
-            return (s[start..end].Trim(), -1, -1, -1, -1);
-
-        string cond = s[start..qIdx].Trim();
-        int hashIdx = -1;
-        int nestedTernary = 0;
-        inQuotes = false;
-
-        for (int i = qIdx + 1; i < end; i++)
-        {
-            char c = s[i];
-            if (c == '"') { inQuotes = !inQuotes; continue; }
-            if (inQuotes) continue;
-
-            if (c == '\\' && i + 1 < end && s[i + 1] == '@')
-            {
-                if (IsTernaryNestedOpen(s, start, i))
-                    nestedTernary++;
-                else if (nestedTernary > 0)
-                    nestedTernary--;
-                i++;
-                continue;
-            }
-            if (c == '\\' && i + 1 < end) { i++; continue; }
-
-            if (c == '#' && nestedTernary == 0)
-            {
-                hashIdx = i;
-                break;
-            }
-        }
-
-        if (hashIdx >= 0)
-            return (cond, qIdx + 1, hashIdx, hashIdx + 1, end);
-
-        return (cond, qIdx + 1, end, -1, -1);
     }
 
     private static (string Expr, string? WidthSpec, FormAlignment Alignment) ParseInterpolationParts(string inner)
