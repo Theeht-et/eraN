@@ -38,6 +38,7 @@
     <Compile Remove="..\Emuera\UI\Game\EmueraConsole.cs" />
     <Compile Remove="..\Emuera\UI\Game\EmueraConsole.Print.cs" />
     <Compile Remove="..\Emuera\UI\Game\HotkeyState.cs" />
+    <Compile Remove="..\Emuera\UI\Game\StringMeasure.cs" />
     <!-- Clipboard processor depends on Forms.MainWindow and is only used by the form. -->
     <Compile Remove="..\Emuera\Runtime\Script\Statements\Clipboard.cs" />
   </ItemGroup>

@@ -11,6 +11,7 @@ using Xunit;
 
 namespace EraTrans.v2.Tests;
 
+[Collection("EmueraEngine")]
 public sealed class AstAndStoreTests
 {
     [Fact]
@@ -286,7 +287,7 @@ public sealed class AstAndStoreTests
 
             // 3. tools/list
             var listResp = JsonNode.Parse(server.ProcessLine("""{"jsonrpc":"2.0","id":2,"method":"tools/list"}""")!)!;
-            Assert.Equal(9, listResp["result"]!["tools"]!.AsArray().Count);
+            Assert.Equal(12, listResp["result"]!["tools"]!.AsArray().Count);
 
             // 4. eratrans_init
             string callInit = JsonSerializer.Serialize(new

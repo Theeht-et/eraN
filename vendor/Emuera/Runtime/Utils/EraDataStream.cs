@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text;
@@ -32,13 +32,16 @@ internal sealed class EraDataReader : IDisposable
 	//    file = new FileStream(filepath, FileMode.Open, FileAccess.Read);
 	//    reader = new StreamReader(file, Config.Encode);
 	//}
-	public EraDataReader(FileStream file)
+	public EraDataReader(Stream file, bool leaveOpen = false)
 	{
 		this.file = file;
-		file.Seek(0, SeekOrigin.Begin);
-		reader = new StreamReader(file, EncodingHandler.DetectEncoding(file));
+		this.leaveOpen = leaveOpen;
+		if (file.CanSeek)
+			file.Seek(0, SeekOrigin.Begin);
+		reader = new StreamReader(file, EncodingHandler.DetectEncoding(file), detectEncodingFromByteOrderMarks: true, bufferSize: -1, leaveOpen: leaveOpen);
 	}
-	FileStream file;
+	Stream file;
+	readonly bool leaveOpen;
 	StreamReader reader;
 	public const string FINISHER = "__FINISHED";
 	public const string EMU_1700_START = "__EMUERA_STRAT__";
@@ -436,8 +439,8 @@ internal sealed class EraDataReader : IDisposable
 	public void Dispose()
 	{
 		if (reader != null)
-			reader.Close();
-		else if (file != null)
+			reader.Dispose();
+		else if (file != null && !leaveOpen)
 			file.Close();
 		file = null;
 		reader = null;
@@ -462,16 +465,18 @@ internal sealed class EraDataWriter : IDisposable
 	//    writer = new StreamWriter(file, Config.SaveEncode);
 	//    //writer = new StreamWriter(filepath, false, Config.SaveEncode);
 	//}
-	public EraDataWriter(FileStream file)
+	public EraDataWriter(Stream file, bool leaveOpen = false)
 	{
 		this.file = file;
-		writer = new StreamWriter(file, Config.Config.SaveEncode);
+		this.leaveOpen = leaveOpen;
+		writer = new StreamWriter(file, Config.Config.SaveEncode, bufferSize: -1, leaveOpen: leaveOpen);
 	}
 
 	public const string FINISHER = EraDataReader.FINISHER;
 	public const string EMU_START = EraDataReader.EMU_1808_START;
 	public const string EMU_SEPARATOR = EraDataReader.EMU_SEPARATOR;
-	FileStream file;
+	Stream file;
+	readonly bool leaveOpen;
 	StreamWriter writer;
 	#region eramaker
 	public void Write(long integer)
@@ -722,8 +727,11 @@ internal sealed class EraDataWriter : IDisposable
 	public void Dispose()
 	{
 		if (writer != null)
-			writer.Close();
-		else if (file != null)
+		{
+			writer.Flush();
+			writer.Dispose();
+		}
+		else if (file != null && !leaveOpen)
 			file.Close();
 		writer = null;
 		file = null;

@@ -24,7 +24,7 @@ namespace MinorShift.Emuera.Analysis;
 /// </summary>
 public static class EmueraAnalyzer
 {
-	private static readonly object gate = new();
+	internal static readonly object Gate = new();
 	private static bool encodingProviderRegistered;
 
 	public static AnalysisResult AnalyzeProject(string projectRoot, string target = null)
@@ -38,7 +38,7 @@ public static class EmueraAnalyzer
 		if (string.IsNullOrWhiteSpace(projectRoot))
 			throw new ArgumentException("projectRoot is required", nameof(projectRoot));
 
-		lock (gate)
+		lock (Gate)
 		{
 			var sw = Stopwatch.StartNew();
 

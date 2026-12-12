@@ -9,6 +9,7 @@ using Xunit;
 
 namespace EraTrans.v2.Tests;
 
+[Collection("EmueraEngine")]
 public sealed class Utf16AndBatchTranslatorTests
 {
     private sealed class ScriptedLlmClient : ILlmClient

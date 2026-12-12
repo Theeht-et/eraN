@@ -2,8 +2,10 @@ using System.Text.Encodings.Web;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 using EraTrans.Core.Models;
+using EraTrans.Core.Validation;
 using EraTrans.Emuera;
 using EraTrans.Store;
+using MinorShift.Emuera.Headless;
 
 namespace EraTrans.Host;
 
@@ -113,8 +115,11 @@ public sealed class McpServer
                 "eratrans_export" => CallExport(args),
                 "eratrans_apply" => CallApply(args),
                 "eratrans_verify" => CallVerify(args),
+                "eratrans_lint" => CallLint(args),
                 "eratrans_glossary_list" => CallGlossaryList(args),
                 "eratrans_glossary_upsert" => CallGlossaryUpsert(args),
+                "eratrans_gen_vectors" => CallGenVectors(args),
+                "eratrans_run_batch" => CallRunBatch(args),
                 _ => throw new ArgumentException($"Unknown tool: {toolName}")
             };
 
@@ -231,8 +236,9 @@ public sealed class McpServer
             occurrences,
             new WriteBackOptions(preserveCsvIds, injectDisplayNames),
             glossary);
+        var lintReport = store.LintTranslations(maxIssues: 50);
         EmueraVerifyReport? verifyReport = verify ? new EmueraVerifier().Verify(outDir) : null;
-        return new { ok = true, dbPath, report, verifyReport };
+        return new { ok = lintReport.ErrorCount == 0, dbPath, report, lintReport, verifyReport };
     }
 
     private object CallVerify(JsonObject args)
@@ -246,6 +252,17 @@ public sealed class McpServer
         int? newLevel2 = baseline != null ? report.Level2Count - baseline.Level2Count : null;
         int? newLevel3 = baseline != null ? report.Level3Count - baseline.Level3Count : null;
         return new { ok = report.Success, report, baseline, newLevel2, newLevel3 };
+    }
+
+    private object CallLint(JsonObject args)
+    {
+        string dbPath = args["dbPath"]?.GetValue<string>() ?? _defaultDbPath;
+        int maxPrintCWidth = args["maxPrintCWidth"]?.GetValue<int>() ?? TranslationLinter.DefaultMaxPrintCWidth;
+        int limit = args["limit"]?.GetValue<int>() ?? 200;
+
+        using var store = new SqliteStore(dbPath);
+        var report = store.LintTranslations(maxPrintCWidth, limit);
+        return new { ok = report.ErrorCount == 0, dbPath, report };
     }
 
     private object CallGlossaryList(JsonObject args)
@@ -270,6 +287,66 @@ public sealed class McpServer
         using var store = new SqliteStore(dbPath);
         int upserted = store.UpsertGlossaryEntries(entries);
         return new { ok = true, dbPath, upserted };
+    }
+
+    private object CallGenVectors(JsonObject args)
+    {
+        string gameDir = args["gameDir"]?.GetValue<string>()
+            ?? throw new ArgumentException("Missing required argument: gameDir");
+        var functions = args["functions"] is JsonArray fnArr
+            ? fnArr.Select(n => n?.GetValue<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).ToList()
+            : null;
+        int maxVectors = args["maxVectorsPerFunction"]?.GetValue<int>() ?? 64;
+        bool includeBranchless = args["includeBranchlessFunctions"]?.GetValue<bool>() ?? true;
+
+        var report = new ConditionStackVectorGenerator().Generate(
+            gameDir,
+            new VectorGenOptions(functions, maxVectors, includeBranchless));
+        return new { ok = true, report };
+    }
+
+    private object CallRunBatch(JsonObject args)
+    {
+        string gameDir = args["gameDir"]?.GetValue<string>()
+            ?? throw new ArgumentException("Missing required argument: gameDir");
+        bool autoGenerate = args["autoGenerate"]?.GetValue<bool>() ?? false;
+        int maxLineWidthChars = args["maxLineWidthChars"]?.GetValue<int>() ?? 0;
+        int maxLineWidthPx = args["maxLineWidthPx"]?.GetValue<int>() ?? 0;
+        bool checkPlaceholders = args["checkUnresolvedPlaceholders"]?.GetValue<bool>() ?? true;
+        var scopeFunctions = args["coverageScopeFunctions"] is JsonArray scopeArr
+            ? scopeArr.Select(n => n?.GetValue<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).ToList()
+            : null;
+
+        List<BatchTestCase> cases;
+        if (args["cases"] is JsonNode casesNode)
+        {
+            cases = JsonSerializer.Deserialize<List<BatchTestCase>>(casesNode.ToJsonString(), PrettyJson) ?? [];
+        }
+        else if (autoGenerate)
+        {
+            var functions = args["functions"] is JsonArray fnArr
+                ? fnArr.Select(n => n?.GetValue<string>()).Where(s => !string.IsNullOrWhiteSpace(s)).Select(s => s!).ToList()
+                : null;
+            cases = new ConditionStackVectorGenerator()
+                .Generate(gameDir, new VectorGenOptions(functions))
+                .Vectors
+                .ToList();
+        }
+        else
+        {
+            throw new ArgumentException("Missing required argument: cases (or set autoGenerate: true)");
+        }
+
+        using var session = new HeadlessRuntimeSession();
+        session.Initialize(gameDir);
+        var report = session.RunBatch(new BatchRunRequest(
+            Cases: cases,
+            MaxLineWidthChars: maxLineWidthChars,
+            MaxLineWidthPx: maxLineWidthPx,
+            CheckUnresolvedPlaceholders: checkPlaceholders,
+            CoverageScopeFunctions: scopeFunctions));
+
+        return new { ok = report.FailedCases == 0, report };
     }
 
     private static string MakeError(JsonNode? id, int code, string message) =>
@@ -406,6 +483,21 @@ public sealed class McpServer
         },
         new
         {
+            name = "eratrans_lint",
+            description = "Run static format integrity (unclosed %, {, \\@, raw newlines) and command-aware East Asian display width lint (PRINTC overflow) on translated entries.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    dbPath = new { type = "string", description = "SQLite DB path." },
+                    maxPrintCWidth = new { type = "integer", description = "Max static display width for fixed-column PRINTC commands (default 28)." },
+                    limit = new { type = "integer", description = "Max issues returned (default 200)." }
+                }
+            }
+        },
+        new
+        {
             name = "eratrans_glossary_list",
             description = "List extracted CSV & custom glossary terms from SQLite (optionally filtered by table or translated status).",
             inputSchema = new
@@ -448,6 +540,63 @@ public sealed class McpServer
                     }
                 },
                 required = new[] { "entries" }
+            }
+        },
+        new
+        {
+            name = "eratrans_gen_vectors",
+            description = "Traverse Emuera AST with a condition_stack (inheriting outer IF/SELECTCASE conditions and negating prior siblings) to auto-generate BatchTestCase vectors.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    gameDir = new { type = "string", description = "Path to the ERA game root directory." },
+                    functions = new { type = "array", items = new { type = "string" }, description = "Optional list of target @FUNC names to scan." },
+                    maxVectorsPerFunction = new { type = "integer", description = "Maximum vectors generated per function (default 64)." },
+                    includeBranchlessFunctions = new { type = "boolean", description = "Include a baseline vector for functions without IF/SELECTCASE branches (default true)." }
+                },
+                required = new[] { "gameDir" }
+            }
+        },
+        new
+        {
+            name = "eratrans_run_batch",
+            description = "Execute batch test cases in headless Emuera using snapshot/restore, variable overrides, forced_rand, runtime UI/placeholder assertions, and line coverage tracking.",
+            inputSchema = new
+            {
+                type = "object",
+                properties = new
+                {
+                    gameDir = new { type = "string", description = "Path to the ERA game root directory." },
+                    cases = new
+                    {
+                        type = "array",
+                        description = "Batch test cases [{caseId, funcName, varOverrides, forcedRand, inputs, useTitleFlow, autoEnsureCharacter}]. Optional if autoGenerate is true.",
+                        items = new
+                        {
+                            type = "object",
+                            properties = new
+                            {
+                                caseId = new { type = "string" },
+                                funcName = new { type = "string" },
+                                varOverrides = new { type = "object" },
+                                forcedRand = new { type = "array", items = new { type = "integer" } },
+                                inputs = new { type = "array", items = new { type = "string" } },
+                                useTitleFlow = new { type = "boolean" },
+                                autoEnsureCharacter = new { type = "boolean" }
+                            },
+                            required = new[] { "funcName" }
+                        }
+                    },
+                    autoGenerate = new { type = "boolean", description = "If true and cases is omitted, auto-generate vectors via ConditionStackVectorGenerator." },
+                    functions = new { type = "array", items = new { type = "string" }, description = "Optional target functions when autoGenerate is true." },
+                    maxLineWidthChars = new { type = "integer", description = "Maximum display width in East Asian half-width chars before flagging UI_OVERFLOW (0 disables)." },
+                    maxLineWidthPx = new { type = "integer", description = "Maximum display width in pixels before flagging UI_OVERFLOW_PX (0 disables)." },
+                    checkUnresolvedPlaceholders = new { type = "boolean", description = "Flag unresolved %...% placeholders in runtime output (default true)." },
+                    coverageScopeFunctions = new { type = "array", items = new { type = "string" }, description = "Optional list of function names to scope the coverage denominator." }
+                },
+                required = new[] { "gameDir" }
             }
         }
     ];

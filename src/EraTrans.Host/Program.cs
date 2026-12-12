@@ -1,9 +1,11 @@
 using System.Text.Encodings.Web;
 using System.Text.Json;
 using EraTrans.Core.Models;
+using EraTrans.Core.Validation;
 using EraTrans.Emuera;
 using EraTrans.Host.Translation;
 using EraTrans.Store;
+using MinorShift.Emuera.Headless;
 
 namespace EraTrans.Host;
 
@@ -72,6 +74,7 @@ public static class Program
                     injectDisplayNames: !args.Contains("--no-display-inject"),
                     verify: args.Contains("--verify")),
                 "verify" => RunVerify(GetArg("--game"), GetArg("--baseline")),
+                "lint" => RunLint(GetArg("--db") ?? "eratrans.db", int.TryParse(GetArg("--max-printc-width"), out int lpw) ? lpw : TranslationLinter.DefaultMaxPrintCWidth, int.TryParse(GetArg("--limit"), out int llim) ? llim : 200),
                 "glossary-list" => RunGlossaryList(
                     GetArg("--db") ?? "eratrans.db",
                     GetArg("--table"),
@@ -83,6 +86,12 @@ public static class Program
                     GetArg("--original"),
                     GetArg("--translation"),
                     args.Contains("--verified")),
+                "gen-vectors" => RunGenVectors(GetArg("--game"), GetArg("--func")),
+                "run-batch" => RunBatchCli(
+                    GetArg("--game"),
+                    GetArg("--cases"),
+                    int.TryParse(GetArg("--max-width"), out int mw) ? mw : 0,
+                    args.Contains("--auto")),
                 "mcp" => RunMcp(GetArg("--db") ?? "eratrans.db"),
                 _ => Fail($"Unknown command: {cmd}")
             };
@@ -222,9 +231,10 @@ public static class Program
         var options = new WriteBackOptions(preserveCsvIdentifiers, injectDisplayNames);
         var report = new SourceWriteBack().ApplyToDirectory(gameDir, outDir, occurrences, options, glossary);
 
+        var lintReport = store.LintTranslations(maxIssues: 50);
         EmueraVerifyReport? verifyReport = verify ? new EmueraVerifier().Verify(outDir) : null;
-        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, report, verifyReport }, JsonOpts));
-        return 0;
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = lintReport.ErrorCount == 0, dbPath, report, lintReport, verifyReport }, JsonOpts));
+        return lintReport.ErrorCount == 0 ? 0 : 2;
     }
 
     private static int RunVerify(string? gameDir, string? baselineDir)
@@ -238,6 +248,14 @@ public static class Program
         int? newLevel3 = baseline != null ? report.Level3Count - baseline.Level3Count : null;
         Console.WriteLine(JsonSerializer.Serialize(new { ok = report.Success, report, baseline, newLevel2, newLevel3 }, JsonOpts));
         return report.Success ? 0 : 1;
+    }
+
+    private static int RunLint(string dbPath, int maxPrintCWidth, int limit)
+    {
+        using var store = new SqliteStore(dbPath);
+        var report = store.LintTranslations(maxPrintCWidth, limit);
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = report.ErrorCount == 0, dbPath, report }, JsonOpts));
+        return report.ErrorCount == 0 ? 0 : 2;
     }
 
     private static int RunGlossaryList(string dbPath, string? table, bool onlyTranslated, int limit)
@@ -265,6 +283,44 @@ public static class Program
         int upserted = store.UpsertGlossaryEntries(entries);
         Console.WriteLine(JsonSerializer.Serialize(new { ok = true, dbPath, upserted }, JsonOpts));
         return 0;
+    }
+
+    private static int RunGenVectors(string? gameDir, string? funcArg)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return Fail("Missing --game <dir>");
+        var funcs = string.IsNullOrWhiteSpace(funcArg)
+            ? null
+            : funcArg.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        var report = new ConditionStackVectorGenerator().Generate(gameDir, new VectorGenOptions(funcs));
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = true, report }, JsonOpts));
+        return 0;
+    }
+
+    private static int RunBatchCli(string? gameDir, string? casesPath, int maxWidthChars, bool autoGen)
+    {
+        if (string.IsNullOrWhiteSpace(gameDir)) return Fail("Missing --game <dir>");
+        List<BatchTestCase> cases;
+        if (!string.IsNullOrWhiteSpace(casesPath))
+        {
+            cases = JsonSerializer.Deserialize<List<BatchTestCase>>(File.ReadAllText(casesPath), JsonOpts) ?? [];
+        }
+        else if (autoGen)
+        {
+            cases = new ConditionStackVectorGenerator().Generate(gameDir).Vectors.ToList();
+        }
+        else
+        {
+            string stdin = Console.In.ReadToEnd();
+            if (string.IsNullOrWhiteSpace(stdin))
+                return Fail("Missing --cases <file>, --auto, or stdin JSON");
+            cases = JsonSerializer.Deserialize<List<BatchTestCase>>(stdin, JsonOpts) ?? [];
+        }
+
+        using var session = new HeadlessRuntimeSession();
+        session.Initialize(gameDir);
+        var report = session.RunBatch(new BatchRunRequest(cases, MaxLineWidthChars: maxWidthChars));
+        Console.WriteLine(JsonSerializer.Serialize(new { ok = report.FailedCases == 0, report }, JsonOpts));
+        return report.FailedCases == 0 ? 0 : 2;
     }
 
     private static int RunMcp(string dbPath)
@@ -297,8 +353,11 @@ public static class Program
               apply     --game <dir> --db <path> --out <dir>  Write translations back (preserves CSV IDs + injects _ERATRANS_TR_NAME)
                         [--raw-csv] [--no-display-inject] [--verify]
               verify    --game <dir> [--baseline <origDir>]  Run headless EmueraAnalyzer verification
+              lint      --db <path> [--max-printc-width 28] [--limit 200]  Run static format & width lint
               glossary-list --db <path> [--table T] [--translated-only]  List glossary terms
               glossary-set  --db <path> [--table T --original O --translation X]  Upsert glossary terms
+              gen-vectors --game <dir> [--func F1,F2]  Auto-generate condition_stack test vectors
+              run-batch   --game <dir> [--cases f.json | --auto] [--max-width N]  Run headless batch test
               mcp       [--db <path>]                Run stdio MCP Server for AI Agents
             """);
     }

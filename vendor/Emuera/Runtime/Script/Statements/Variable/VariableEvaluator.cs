@@ -1,4 +1,4 @@
-﻿using MinorShift.Emuera.GameData.Variable;
+using MinorShift.Emuera.GameData.Variable;
 using MinorShift.Emuera.GameView;
 using MinorShift.Emuera.Runtime.Config.JSON;
 using MinorShift.Emuera.Runtime.Script.Data;
@@ -52,8 +52,22 @@ internal sealed class VariableEvaluator : IDisposable
 	{
 		rand.GetRand(RANDDATA);
 	}
+	internal Func<long, long?>? ForcedRandProvider { get; set; }
+
 	public long GetNextRand(long max)
 	{
+		if (ForcedRandProvider != null)
+		{
+			long? forced = ForcedRandProvider(max);
+			if (forced.HasValue)
+			{
+				if (max <= 0) return 0;
+				long v = forced.Value;
+				if (v < 0) v = 0;
+				if (v >= max) v = max - 1;
+				return v;
+			}
+		}
 		if (JSONConfig.Data.UseNewRandom)
 		{
 			return _newRand.NextInt64(max);

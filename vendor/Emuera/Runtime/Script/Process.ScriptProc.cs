@@ -1,4 +1,4 @@
-﻿using MinorShift.Emuera.GameData.Variable;
+using MinorShift.Emuera.GameData.Variable;
 using MinorShift.Emuera.GameProc.Function;
 using MinorShift.Emuera.Runtime.Config;
 using MinorShift.Emuera.Runtime.Script;
@@ -16,6 +16,8 @@ namespace MinorShift.Emuera.GameProc;
 
 internal sealed partial class Process
 {
+	internal Action<LogicalLine>? OnLineExecuted { get; set; }
+
 	private void runScriptProc()
 	{
 		while (true)
@@ -26,6 +28,7 @@ internal sealed partial class Process
 			if (Config.InfiniteLoopAlertTime > 0 && (state.lineCount % 10000 == 0))
 				checkInfiniteLoop();
 			LogicalLine line = state.CurrentLine;
+			OnLineExecuted?.Invoke(line);
 			//これがNULLになる様な処理は現状ないはず
 			//if (line == null)
 			//	throw new ExeEE("Emuera.exeは次に実行する行を見失いました");
