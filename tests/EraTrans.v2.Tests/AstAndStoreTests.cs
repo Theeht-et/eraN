@@ -11,6 +11,7 @@ using Xunit;
 
 namespace EraTrans.v2.Tests;
 
+[Collection("EmueraEngine")]
 public sealed class AstAndStoreTests
 {
     [Fact]
