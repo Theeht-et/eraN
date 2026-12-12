@@ -1,5 +1,4 @@
-using System.Text;
-using System.Text.RegularExpressions;
+using EraTrans.Core.Text;
 
 namespace EraTrans.Core.Validation;
 
@@ -19,30 +18,27 @@ public sealed record LintIssue(
     int LineNo = 0,
     string? CommandKind = null,
     int OriginalWidth = 0,
-    int TranslationWidth = 0
-);
+    int TranslationWidth = 0);
 
 public sealed record LintReport(
     int CheckedOccurrences,
     int ErrorCount,
     int WarningCount,
-    IReadOnlyList<LintIssue> Issues
-);
+    IReadOnlyList<LintIssue> Issues);
 
 /// <summary>
-/// 阶段 1 静态翻译质检器（零引擎启动开销、纯托管跨平台）：
-/// 1) 校验 FORM 表达式定界符完整性（未闭合 % / { } / \@、非法换行）；
-/// 2) 按指令类型区分固定栏宽（PRINTC/PRINTLC/PRINTBUTTONC）与普通剧情文本，计算东亚等宽字符显示宽度，
-///    避免对自动折行的长剧情产生误报。
+/// 本地化翻译静态质检器（零开销、纯托管逻辑，直接集成到 Commit 与 Lint 流程）：
+/// 1. 校验格式完整性（禁止单行词条出现原始换行、未闭合 \@...\@、%...% 或 {...}）；
+/// 2. 结合指令类型（PRINTC/PRINTLC 等定宽列 vs PRINTBUTTON vs 普通对话）检测显示宽度溢出。
 /// </summary>
-public static partial class TranslationLinter
+public static class TranslationLinter
 {
     public const int DefaultMaxPrintCWidth = 28;
 
     private static readonly HashSet<string> FixedColumnCommands = new(StringComparer.OrdinalIgnoreCase)
     {
-        "PRINTC", "PRINTLC", "PRINTFORMC", "PRINTFORMLC", "PRINTBUTTONC",
-        "PRINTBUTTONLC", "PRINTSINGLEC"
+        "PRINTC", "PRINTLC", "PRINTFORMC", "PRINTFORMLC",
+        "PRINTBUTTONC", "PRINTBUTTONLC", "PRINTSINGLEC"
     };
 
     private static readonly HashSet<string> FormLikeCommands = new(StringComparer.OrdinalIgnoreCase)
@@ -53,31 +49,10 @@ public static partial class TranslationLinter
         "STRFORM"
     };
 
-    [GeneratedRegex(@"\\@.*?\\@|%[^%\r\n]+%|\{[^}\r\n]+\}", RegexOptions.Singleline)]
-    private static partial Regex PlaceholderSpanRegex();
-
-    [GeneratedRegex(@"\\@", RegexOptions.None)]
-    private static partial Regex TernaryMarkerRegex();
-
     /// <summary>
-    /// 计算字符串在等宽终端/Emuera 默认字体下的近似显示宽度（半角=1，全角/CJK=2）。
+    /// 计算字符串在 Emuera 控制台下的精确显示宽度（统一委托给 EraDisplayWidth）。
     /// </summary>
-    public static int GetDisplayWidth(string? text)
-    {
-        if (string.IsNullOrEmpty(text)) return 0;
-        int width = 0;
-        foreach (Rune rune in text.EnumerateRunes())
-        {
-            int v = rune.Value;
-            if (v is '\r' or '\n' or '\t' || char.IsControl((char)Math.Min(v, 0xFFFF)))
-            {
-                if (v == '\t') width += 4;
-                continue;
-            }
-            width += IsEastAsianWide(v) ? 2 : 1;
-        }
-        return width;
-    }
+    public static int GetDisplayWidth(string? text) => EraDisplayWidth.GetWidth(text);
 
     /// <summary>
     /// 剥离 %VAR% / {EXPR} / \@COND?A#B\@ 动态占位符后，测量静态文本部分的显示宽度。
@@ -85,8 +60,8 @@ public static partial class TranslationLinter
     public static int GetStaticDisplayWidth(string? text)
     {
         if (string.IsNullOrEmpty(text)) return 0;
-        string stripped = PlaceholderSpanRegex().Replace(text, string.Empty);
-        return GetDisplayWidth(stripped);
+        string stripped = EraFormParser.ExtractStaticText(text);
+        return EraDisplayWidth.GetWidth(stripped);
     }
 
     public static bool IsFixedColumnCommand(string? commandKind) =>
@@ -102,7 +77,7 @@ public static partial class TranslationLinter
 
     /// <summary>
     /// 格式完整性校验（用于 Commit 严格拦截与静态 Lint）：
-    /// 检查非法换行、未闭合的 \@、% 和 { }。
+    /// 基于 EraFormParser 检查非法换行、未闭合的 \@、% 和 { }。
     /// </summary>
     public static IReadOnlyList<LintIssue> ValidateFormat(
         string original,
@@ -128,39 +103,38 @@ public static partial class TranslationLinter
                 textHash, relFile, funcName, lineNo, commandKind));
         }
 
-        // 2. 检查 \@...\@ 三元条件标记是否成对
-        int origTernary = TernaryMarkerRegex().Count(original);
-        int transTernary = TernaryMarkerRegex().Count(translation);
-        if (transTernary % 2 != 0 || (origTernary > 0 && transTernary != origTernary))
+        var origParsed = EraFormParser.Parse(original);
+        var transParsed = EraFormParser.Parse(translation);
+
+        // 2. 检查 \@...\@ 三元条件标记是否成对且数量一致
+        int origTernaryCount = CountConditionals(origParsed.Segments);
+        int transTernaryCount = CountConditionals(transParsed.Segments);
+        if (transParsed.HasUnclosedTernary || (origTernaryCount > 0 && transTernaryCount != origTernaryCount))
         {
             issues.Add(new LintIssue(
                 LintSeverity.Error,
                 "UNCLOSED_TERNARY",
-                $"Ternary marker '\\@' count mismatch or unclosed (expected {origTernary}, got {transTernary}).",
+                $"Ternary marker '\\@' count mismatch or unclosed (expected {origTernaryCount} blocks, got {transTernaryCount}, unclosed={transParsed.HasUnclosedTernary}).",
                 textHash, relFile, funcName, lineNo, commandKind));
         }
 
         // 3. 仅在 FORM 类指令（或未指定指令类型但原文含配对占位符）时校验 % 和 { } 配对；
         // 普通 PRINT/PRINTL/PRINTW/CSV 中的 % 属于字面量百分号，不做 FORM 校验
         bool checkFormDelimiters = IsFormLikeCommand(commandKind)
-            || (string.IsNullOrWhiteSpace(commandKind)
-                && (PlaceholderSpanRegex().IsMatch(original)));
+            || (string.IsNullOrWhiteSpace(commandKind) && origParsed.HasDynamicSegments);
 
         if (checkFormDelimiters)
         {
-            string withoutTernary = StripTernaryBlocks(translation);
-
-            int percentCount = CountUnescapedChar(withoutTernary, '%');
-            if (percentCount % 2 != 0)
+            if (transParsed.HasUnclosedPercent)
             {
                 issues.Add(new LintIssue(
                     LintSeverity.Error,
                     "UNCLOSED_PERCENT",
-                    $"Unclosed '%' expression delimiter in FORM string (unescaped '%' count={percentCount}).",
+                    "Unclosed '%' expression delimiter in FORM string.",
                     textHash, relFile, funcName, lineNo, commandKind));
             }
 
-            if (!AreBracesBalanced(withoutTernary))
+            if (transParsed.HasUnbalancedBrace)
             {
                 issues.Add(new LintIssue(
                     LintSeverity.Error,
@@ -234,85 +208,18 @@ public static partial class TranslationLinter
         return issues;
     }
 
-    private static string StripTernaryBlocks(string s)
-    {
-        var sb = new StringBuilder(s.Length);
-        int i = 0;
-        while (i < s.Length)
-        {
-            if (i + 1 < s.Length && s[i] == '\\' && s[i + 1] == '@')
-            {
-                int end = s.IndexOf(@"\@", i + 2, StringComparison.Ordinal);
-                if (end >= 0)
-                {
-                    i = end + 2;
-                    continue;
-                }
-            }
-            sb.Append(s[i]);
-            i++;
-        }
-        return sb.ToString();
-    }
-
-    private static int CountUnescapedChar(string s, char target)
+    private static int CountConditionals(IReadOnlyList<FormSegment> segments)
     {
         int count = 0;
-        for (int i = 0; i < s.Length; i++)
+        foreach (var seg in segments)
         {
-            if (s[i] == '\\')
+            if (seg.Kind == FormSegmentKind.Conditional)
             {
-                i++; // skip escaped char
-                continue;
-            }
-            if (s[i] == target)
                 count++;
+                if (seg.ThenSegments != null) count += CountConditionals(seg.ThenSegments);
+                if (seg.ElseSegments != null) count += CountConditionals(seg.ElseSegments);
+            }
         }
         return count;
-    }
-
-    private static bool AreBracesBalanced(string s)
-    {
-        int depth = 0;
-        bool inPercent = false;
-        for (int i = 0; i < s.Length; i++)
-        {
-            char c = s[i];
-            if (c == '\\')
-            {
-                i++;
-                continue;
-            }
-            if (c == '%')
-            {
-                inPercent = !inPercent;
-                continue;
-            }
-            if (inPercent) continue;
-
-            if (c == '{') depth++;
-            else if (c == '}')
-            {
-                if (depth == 0) return false;
-                depth--;
-            }
-        }
-        return depth == 0;
-    }
-
-    private static bool IsEastAsianWide(int v)
-    {
-        return (v >= 0x1100 && v <= 0x115F)
-            || v == 0x2329 || v == 0x232A
-            || (v >= 0x2E80 && v <= 0x303E)
-            || (v >= 0x3040 && v <= 0xA4CF)
-            || (v >= 0xAC00 && v <= 0xD7A3)
-            || (v >= 0xF900 && v <= 0xFAFF)
-            || (v >= 0xFE10 && v <= 0xFE19)
-            || (v >= 0xFE30 && v <= 0xFE6F)
-            || (v >= 0xFF01 && v <= 0xFF60)
-            || (v >= 0xFFE0 && v <= 0xFFE6)
-            || (v >= 0x20000 && v <= 0x2FFFD)
-            || (v >= 0x30000 && v <= 0x3FFFD);
     }
 }

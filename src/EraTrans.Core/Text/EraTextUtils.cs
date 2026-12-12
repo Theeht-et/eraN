@@ -20,14 +20,8 @@ public static partial class EraTextUtils
     [GeneratedRegex(@"^[\s\u3000│┃─━┌┐└┘├┤┬┴┼╭╮╯╰／＼＿￣｜─\-_=+*#.:,;!?^~`'""()\[\]{}<>/\\|]+$")]
     private static partial Regex AsciiArtOnlyRegex();
 
-    [GeneratedRegex(@"%[^%]+%|\{[^}]+\}|\\@[^@]+\\@")]
-    private static partial Regex PlaceholderRegex();
-
     [GeneratedRegex(@"""[^""]*""")]
     private static partial Regex QuotedLiteralInPlaceholderRegex();
-
-    [GeneratedRegex(@"%[^%]+%|\{[^}]+\}")]
-    private static partial Regex NestedPlaceholderRegex();
 
     public static string[] ReadGameLines(string path)
     {
@@ -110,48 +104,53 @@ public static partial class EraTextUtils
 
     public static string ExtractPlaceholderSignature(string text)
     {
-        var matches = PlaceholderRegex().Matches(text);
-        if (matches.Count == 0) return string.Empty;
-        return string.Join("|", matches
-            .Select(m => NormalizePlaceholderToken(m.Value))
-            .OrderBy(v => v, StringComparer.Ordinal));
+        if (string.IsNullOrEmpty(text))
+            return string.Empty;
+
+        var parsed = EraFormParser.Parse(text);
+        var tokens = CollectSignatureTokens(parsed.Segments);
+        if (tokens.Count == 0)
+            return string.Empty;
+
+        return string.Join("|", tokens.OrderBy(v => v, StringComparer.Ordinal));
     }
 
-    private static string NormalizePlaceholderToken(string token)
+    private static List<string> CollectSignatureTokens(IReadOnlyList<FormSegment> segments)
     {
-        if (token.StartsWith(@"\@", StringComparison.Ordinal) && token.EndsWith(@"\@", StringComparison.Ordinal) && token.Length >= 4)
+        var tokens = new List<string>();
+        foreach (var seg in segments)
         {
-            string inner = token[2..^2];
-            int qIdx = inner.IndexOf('?');
-            if (qIdx >= 0)
+            switch (seg.Kind)
             {
-                string cond = inner[..qIdx].Trim();
-                string rest = inner[(qIdx + 1)..];
-                int hashIdx = rest.IndexOf('#');
-                if (hashIdx >= 0)
+                case FormSegmentKind.StringInterpolation:
+                case FormSegmentKind.IntInterpolation:
+                    tokens.Add(QuotedLiteralInPlaceholderRegex().Replace(seg.RawText, "\"\""));
+                    break;
+                case FormSegmentKind.Triple:
+                    tokens.Add("%%%");
+                    break;
+                case FormSegmentKind.Conditional:
                 {
-                    string tNested = ExtractNestedPlaceholders(rest[..hashIdx]);
-                    string fNested = ExtractNestedPlaceholders(rest[(hashIdx + 1)..]);
-                    return $@"\@{cond}?{tNested}#{fNested}\@";
-                }
-                else
-                {
-                    string tNested = ExtractNestedPlaceholders(rest);
-                    return $@"\@{cond}?{tNested}\@";
+                    string cond = seg.Condition ?? string.Empty;
+                    string thenNested = seg.ThenSegments is { Count: > 0 }
+                        ? string.Join(",", CollectSignatureTokens(seg.ThenSegments).OrderBy(v => v, StringComparer.Ordinal))
+                        : string.Empty;
+                    if (seg.ElseSegments != null)
+                    {
+                        string elseNested = seg.ElseSegments.Count > 0
+                            ? string.Join(",", CollectSignatureTokens(seg.ElseSegments).OrderBy(v => v, StringComparer.Ordinal))
+                            : string.Empty;
+                        tokens.Add($@"\@{cond}?{thenNested}#{elseNested}\@");
+                    }
+                    else
+                    {
+                        tokens.Add($@"\@{cond}?{thenNested}\@");
+                    }
+                    break;
                 }
             }
         }
-
-        return QuotedLiteralInPlaceholderRegex().Replace(token, "\"\"");
-    }
-
-    private static string ExtractNestedPlaceholders(string branch)
-    {
-        var nested = NestedPlaceholderRegex().Matches(branch);
-        if (nested.Count == 0) return string.Empty;
-        return string.Join(",", nested
-            .Select(m => QuotedLiteralInPlaceholderRegex().Replace(m.Value, "\"\""))
-            .OrderBy(v => v, StringComparer.Ordinal));
+        return tokens;
     }
 
     public const int CoreSkeletonMaxDepth = 2;
