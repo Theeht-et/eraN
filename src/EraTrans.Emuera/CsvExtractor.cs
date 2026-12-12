@@ -49,46 +49,41 @@ internal static class CsvExtractor
                         continue;
                     }
 
-                    (string fieldName, string value)? charaEntry = col0 switch
+                    (string fieldName, int valueCol)? charaTarget = col0 switch
                     {
-                        "名前" or "NAME" => ("NAME", cols[1].Trim()),
-                        "呼び名" or "CALLNAME" => ("CALLNAME", cols[1].Trim()),
-                        "あだ名" or "NICKNAME" => ("NICKNAME", cols[1].Trim()),
-                        "主人の呼び方" or "MASTERNAME" => ("MASTERNAME", cols[1].Trim()),
-                        "CSTR" when cols.Length >= 3 => ($"CSTR:{cols[1].Trim()}", cols[2].Trim()),
+                        "名前" or "NAME" => ("NAME", 1),
+                        "呼び名" or "CALLNAME" => ("CALLNAME", 1),
+                        "あだ名" or "NICKNAME" => ("NICKNAME", 1),
+                        "主人の呼び方" or "MASTERNAME" => ("MASTERNAME", 1),
+                        "CSTR" when cols.Length >= 3 => ($"CSTR:{cols[1].Trim()}", 2),
                         _ => null
                     };
 
-                    if (charaEntry == null || !EraTextUtils.JapaneseCharRegex().IsMatch(charaEntry.Value.value))
+                    if (charaTarget == null ||
+                        !EraLineSpanScanner.TryGetCsvColumnSpan(raw, charaTarget.Value.valueCol, out var charaSpan, out string val) ||
+                        !EraTextUtils.JapaneseCharRegex().IsMatch(val))
                         continue;
 
-                    string val = charaEntry.Value.value;
-                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
-                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
-                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"CHARA:{charaNo}:{charaEntry.Value.fieldName}");
+                    AddCsvItem(outItems, val, csvTier, rel, i + 1, charaSpan.Start, charaSpan.End, $"CHARA:{charaNo}:{charaTarget.Value.fieldName}");
                 }
                 else if (isGameBase)
                 {
                     if (col0 is not ("タイトル" or "TITLE" or "作者" or "AUTHOR"))
                         continue;
 
-                    string val = cols[1].Trim();
-                    if (!EraTextUtils.JapaneseCharRegex().IsMatch(val))
+                    if (!EraLineSpanScanner.TryGetCsvColumnSpan(raw, 1, out var gbSpan, out string val) ||
+                        !EraTextUtils.JapaneseCharRegex().IsMatch(val))
                         continue;
 
-                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
-                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
-                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"GAMEBASE:{col0}");
+                    AddCsvItem(outItems, val, csvTier, rel, i + 1, gbSpan.Start, gbSpan.End, $"GAMEBASE:{col0}");
                 }
                 else
                 {
-                    string val = cols[1].Trim();
-                    if (!EraTextUtils.JapaneseCharRegex().IsMatch(val))
+                    if (!EraLineSpanScanner.TryGetCsvColumnSpan(raw, 1, out var colSpan, out string val) ||
+                        !EraTextUtils.JapaneseCharRegex().IsMatch(val))
                         continue;
 
-                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
-                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
-                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"{fileStem}:{col0}");
+                    AddCsvItem(outItems, val, csvTier, rel, i + 1, colSpan.Start, colSpan.End, $"{fileStem}:{col0}");
                 }
             }
         }

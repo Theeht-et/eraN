@@ -294,6 +294,54 @@ public static class EraLineSpanScanner
         return commentStart < line.Length ? line[..commentStart] : line;
     }
 
+
+    /// <summary>
+    /// 按 CSV 逗号列位置提取指定列的去空白精确区间（避免同行同名列或注释命中 IndexOf 错位）。
+    /// </summary>
+    public static bool TryGetCsvColumnSpan(
+        string rawLine,
+        int columnIndex,
+        out SourceSpan valueSpan,
+        out string value)
+    {
+        valueSpan = default;
+        value = string.Empty;
+
+        if (string.IsNullOrEmpty(rawLine) || columnIndex < 0)
+            return false;
+
+        int commentStart = rawLine.IndexOf(';');
+        int effectiveEnd = commentStart >= 0 ? commentStart : rawLine.Length;
+
+        int colIdx = 0;
+        int colStart = 0;
+        for (int i = 0; i <= effectiveEnd; i++)
+        {
+            if (i == effectiveEnd || rawLine[i] == ',')
+            {
+                if (colIdx == columnIndex)
+                {
+                    int trimStart = colStart;
+                    while (trimStart < i && char.IsWhiteSpace(rawLine[trimStart]))
+                        trimStart++;
+
+                    int trimEnd = i;
+                    while (trimEnd > trimStart && char.IsWhiteSpace(rawLine[trimEnd - 1]))
+                        trimEnd--;
+
+                    valueSpan = new SourceSpan(trimStart, trimEnd);
+                    value = valueSpan.Slice(rawLine);
+                    return trimEnd > trimStart;
+                }
+
+                colIdx++;
+                colStart = i + 1;
+            }
+        }
+
+        return false;
+    }
+
     private static int FindClosingQuote(string s, int startAfterOpenQuote, int end, bool isFormString)
     {
         bool inPercentExpr = false;
