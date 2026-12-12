@@ -297,50 +297,12 @@ internal static partial class SafeCallAnalyzer
 
         int leadingTrim = rawLine.Length - rawLine.TrimStart().Length;
         int baseOffset = leadingTrim + argGroup.Index;
-        string argStr = argGroup.Value;
 
         var result = new List<CallArgSpan>();
-        int argIdx = 0;
-        int start = 0;
-        int depth = 0;
-        bool inQuotes = false;
-
-        for (int i = 0; i <= argStr.Length; i++)
+        foreach (var arg in EraTrans.Core.Text.EraLineSpanScanner.SplitTopLevelArgs(rawLine, baseOffset, stopAtInlineComment: true))
         {
-            bool atEnd = i == argStr.Length;
-            char ch = atEnd ? ',' : argStr[i];
-            if (!atEnd)
-            {
-                if (ch == '"' && (i == 0 || argStr[i - 1] != '\\')) inQuotes = !inQuotes;
-                else if (!inQuotes)
-                {
-                    if (ch == '(') depth++;
-                    else if (ch == ')' && depth > 0) depth--;
-                }
-            }
-
-            if (atEnd || (!inQuotes && depth == 0 && ch == ','))
-            {
-                string rawArg = argStr[start..i];
-                int trimLeft = rawArg.Length - rawArg.TrimStart().Length;
-                string trimmed = rawArg.Trim();
-
-                if (trimmed.StartsWith("@\"", StringComparison.Ordinal) && trimmed.EndsWith('"') && trimmed.Length >= 3)
-                {
-                    int spanStart = baseOffset + start + trimLeft + 2;
-                    int spanEnd = baseOffset + start + trimLeft + trimmed.Length - 1;
-                    result.Add(new CallArgSpan(argIdx, trimmed[2..^1], spanStart, spanEnd));
-                }
-                else if (trimmed.StartsWith('"') && trimmed.EndsWith('"') && trimmed.Length >= 2)
-                {
-                    int spanStart = baseOffset + start + trimLeft + 1;
-                    int spanEnd = baseOffset + start + trimLeft + trimmed.Length - 1;
-                    result.Add(new CallArgSpan(argIdx, trimmed[1..^1], spanStart, spanEnd));
-                }
-
-                argIdx++;
-                start = i + 1;
-            }
+            if (arg.IsQuoted)
+                result.Add(new CallArgSpan(arg.ArgIndex, arg.Content, arg.ContentSpan.Start, arg.ContentSpan.End));
         }
 
         return (callee, result);

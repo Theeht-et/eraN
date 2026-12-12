@@ -521,106 +521,25 @@ public sealed partial class AstExtractor
         }
     }
 
-    private static (string Payload, int SpanStart, int SpanEnd) ExtractPayloadAfterKeyword(string rawLine, string keyword)
-    {
-        if (string.IsNullOrEmpty(rawLine))
-            return (string.Empty, 0, 0);
-
-        int leading = 0;
-        while (leading < rawLine.Length && char.IsWhiteSpace(rawLine[leading]))
-            leading++;
-
-        int start = leading;
-        if (rawLine.AsSpan(leading).StartsWith(keyword, StringComparison.OrdinalIgnoreCase))
-            start = leading + keyword.Length;
-
-        while (start < rawLine.Length && char.IsWhiteSpace(rawLine[start]))
-            start++;
-
-        int end = rawLine.Length;
-        while (end > start && char.IsWhiteSpace(rawLine[end - 1]))
-            end--;
-
-        return (rawLine[start..end], start, end);
-    }
+    private static (string Payload, int SpanStart, int SpanEnd) ExtractPayloadAfterKeyword(string rawLine, string keyword) =>
+        EraLineSpanScanner.ExtractPayloadAfterKeyword(rawLine, keyword);
 
     private static (string Payload, int SpanStart, int SpanEnd) ExtractPrintButtonPayload(InstructionLine instr, string rawLine)
     {
-        if (instr.Argument is SpButtonArgument btnArg && btnArg.PrintStrTerm is SingleStrTerm sst)
-        {
-            string str = sst.Str;
-            int idx = !string.IsNullOrEmpty(str) ? rawLine.IndexOf(str, StringComparison.Ordinal) : -1;
-            if (idx >= 0)
-                return (str, idx, idx + str.Length);
-        }
+        var arg = EraLineSpanScanner.ExtractFirstArgument(rawLine, instr.FunctionCode.ToString());
+        if (arg != null)
+            return (arg.Content, arg.ContentSpan.Start, arg.ContentSpan.End);
 
-        var (afterCmd, baseStart, _) = ExtractPayloadAfterKeyword(rawLine, instr.FunctionCode.ToString());
-        string firstArg = ExtractFirstTopLevelArg(afterCmd);
-        string unquoted = UnquoteEraString(firstArg);
-        int pos = !string.IsNullOrEmpty(unquoted) ? rawLine.IndexOf(unquoted, baseStart, StringComparison.Ordinal) : -1;
-        return pos >= 0 ? (unquoted, pos, pos + unquoted.Length) : (unquoted, baseStart, baseStart + unquoted.Length);
+        return (string.Empty, 0, 0);
     }
 
     private static (string Payload, int SpanStart, int SpanEnd) ExtractHtmlPrintPayload(InstructionLine instr, string rawLine)
     {
-        if (instr.Argument is SpHtmlPrint htmlArg)
-        {
-            if (htmlArg.IsConst && !string.IsNullOrEmpty(htmlArg.ConstStr))
-            {
-                int idx = rawLine.IndexOf(htmlArg.ConstStr, StringComparison.Ordinal);
-                if (idx >= 0)
-                    return (htmlArg.ConstStr, idx, idx + htmlArg.ConstStr.Length);
-            }
-            if (htmlArg.Str is SingleStrTerm sst)
-            {
-                int idx = rawLine.IndexOf(sst.Str, StringComparison.Ordinal);
-                if (idx >= 0)
-                    return (sst.Str, idx, idx + sst.Str.Length);
-            }
-        }
+        var arg = EraLineSpanScanner.ExtractFirstArgument(rawLine, instr.FunctionCode.ToString());
+        if (arg != null)
+            return (arg.Content, arg.ContentSpan.Start, arg.ContentSpan.End);
 
-        var (afterCmd, baseStart, _) = ExtractPayloadAfterKeyword(rawLine, instr.FunctionCode.ToString());
-        string firstArg = ExtractFirstTopLevelArg(afterCmd);
-        string unquoted = UnquoteEraString(firstArg);
-        int pos = !string.IsNullOrEmpty(unquoted) ? rawLine.IndexOf(unquoted, baseStart, StringComparison.Ordinal) : -1;
-        return pos >= 0 ? (unquoted, pos, pos + unquoted.Length) : (unquoted, baseStart, baseStart + unquoted.Length);
-    }
-
-    private static string ExtractFirstTopLevelArg(string exprList)
-    {
-        bool inQuotes = false;
-        int parenDepth = 0;
-        for (int i = 0; i < exprList.Length; i++)
-        {
-            char c = exprList[i];
-            if (c == '\\' && inQuotes && i + 1 < exprList.Length)
-            {
-                i++;
-                continue;
-            }
-            if (c == '"')
-            {
-                inQuotes = !inQuotes;
-            }
-            else if (!inQuotes)
-            {
-                if (c == '(') parenDepth++;
-                else if (c == ')' && parenDepth > 0) parenDepth--;
-                else if (c == ',' && parenDepth == 0)
-                    return exprList[..i].Trim();
-            }
-        }
-        return exprList.Trim();
-    }
-
-    private static string UnquoteEraString(string s)
-    {
-        string trimmed = s.Trim();
-        if (trimmed.StartsWith("@\"", StringComparison.Ordinal) && trimmed.EndsWith('"') && trimmed.Length >= 3)
-            return trimmed[2..^1];
-        if (trimmed.StartsWith('"') && trimmed.EndsWith('"') && trimmed.Length >= 2)
-            return trimmed[1..^1];
-        return trimmed;
+        return (string.Empty, 0, 0);
     }
 
     private static bool UpdateAstBranchStack(
@@ -938,9 +857,20 @@ public sealed partial class AstExtractor
                 }
 
                 string cmd = pm.Groups[1].Value.ToUpperInvariant();
-                string payload = pm.Groups[2].Value.Trim();
-                if (cmd.StartsWith("PRINTBUTTON", StringComparison.Ordinal) || cmd == "HTML_PRINT")
-                    payload = UnquoteEraString(ExtractFirstTopLevelArg(payload));
+                string payload;
+                int spanStart;
+                int spanEnd;
+                if (cmd.StartsWith("PRINTBUTTON", StringComparison.Ordinal) || cmd is "HTML_PRINT" or "HTML_PRINT_ISLAND")
+                {
+                    var arg = EraLineSpanScanner.ExtractFirstArgument(raw, cmd);
+                    payload = arg?.Content ?? string.Empty;
+                    spanStart = arg?.ContentSpan.Start ?? 0;
+                    spanEnd = arg?.ContentSpan.End ?? 0;
+                }
+                else
+                {
+                    (payload, spanStart, spanEnd) = EraLineSpanScanner.ExtractPayloadAfterKeyword(raw, cmd);
+                }
 
                 var branchItems = pendingSif != null
                     ? branchStack.Reverse().Append(pendingSif)
@@ -955,8 +885,8 @@ public sealed partial class AstExtractor
                     rel,
                     fn,
                     lineNo,
-                    0,
-                    payload.Length,
+                    spanStart,
+                    spanEnd,
                     cmd,
                     branchPath,
                     splitLarge ? currentBlock : null);

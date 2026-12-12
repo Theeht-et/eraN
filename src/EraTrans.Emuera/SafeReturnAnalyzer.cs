@@ -267,18 +267,18 @@ internal static partial class SafeReturnAnalyzer
             int rhsBaseOffset = leading + rhsGroup.Index;
             string rhsTrimmed = rhsRaw.Trim();
             int rhsTrimLeft = rhsRaw.Length - rhsRaw.TrimStart().Length;
+            int rhsStart = rhsBaseOffset + rhsTrimLeft;
+            int rhsEnd = rhsStart + rhsTrimmed.Length;
 
-            if (TryGetQuotedSpan(rhsTrimmed, rhsBaseOffset + rhsTrimLeft, out var qSpan))
+            if (EraTrans.Core.Text.EraLineSpanScanner.TryUnwrapQuotedLiteral(codeOnly, rhsStart, rhsEnd, out var contentSpan, out _))
             {
-                results.Add((lineNo, qSpan with { CommandKind = "RETURNF_LOCAL" }));
+                results.Add((lineNo, new ReturnTextSpan(contentSpan.Slice(codeOnly), contentSpan.Start, contentSpan.End, "RETURNF_LOCAL")));
             }
             else if (op == "=" && !rhsTrimmed.Contains('"'))
             {
                 // Plain string assignment: LOCALS = こんにちは
-                int spanStart = rhsBaseOffset + rhsTrimLeft;
-                int spanEnd = spanStart + rhsTrimmed.Length;
-                if (spanEnd > spanStart)
-                    results.Add((lineNo, new ReturnTextSpan(rhsTrimmed, spanStart, spanEnd, "RETURNF_LOCAL")));
+                if (rhsEnd > rhsStart)
+                    results.Add((lineNo, new ReturnTextSpan(rhsTrimmed, rhsStart, rhsEnd, "RETURNF_LOCAL")));
             }
         }
 
@@ -288,39 +288,13 @@ internal static partial class SafeReturnAnalyzer
     private static List<ReturnTextSpan> ExtractQuotedSpansAfterKeyword(string rawLine, string keyword, string commandKind)
     {
         var list = new List<ReturnTextSpan>();
-        string codeOnly = EraSafetyRules.StripInlineComment(rawLine);
-        int leading = 0;
-        while (leading < codeOnly.Length && char.IsWhiteSpace(codeOnly[leading])) leading++;
-
-        if (!codeOnly.AsSpan(leading).StartsWith(keyword, StringComparison.OrdinalIgnoreCase))
-            return list;
-
-        int pos = leading + keyword.Length;
-        while (pos < codeOnly.Length && char.IsWhiteSpace(codeOnly[pos])) pos++;
-
-        string restTrimmed = codeOnly[pos..].TrimEnd();
-        if (TryGetQuotedSpan(restTrimmed, pos, out var singleSpan))
+        var arg = EraTrans.Core.Text.EraLineSpanScanner.ExtractFirstArgument(rawLine, keyword, stopAtInlineComment: true);
+        if (arg is { IsQuoted: true })
         {
-            list.Add(singleSpan with { CommandKind = commandKind });
+            list.Add(new ReturnTextSpan(arg.Content, arg.ContentSpan.Start, arg.ContentSpan.End, commandKind));
         }
 
         return list;
-    }
-
-    private static bool TryGetQuotedSpan(string trimmedExpr, int exprStartOffset, out ReturnTextSpan span)
-    {
-        if (trimmedExpr.StartsWith("@\"", StringComparison.Ordinal) && trimmedExpr.EndsWith('"') && trimmedExpr.Length >= 3)
-        {
-            span = new ReturnTextSpan(trimmedExpr[2..^1], exprStartOffset + 2, exprStartOffset + trimmedExpr.Length - 1, "");
-            return true;
-        }
-        if (trimmedExpr.StartsWith('"') && trimmedExpr.EndsWith('"') && trimmedExpr.Length >= 2)
-        {
-            span = new ReturnTextSpan(trimmedExpr[1..^1], exprStartOffset + 1, exprStartOffset + trimmedExpr.Length - 1, "");
-            return true;
-        }
-        span = default!;
-        return false;
     }
 
     private static bool HasDisplaySemanticToken(string funcName)
