@@ -22,6 +22,14 @@ public sealed partial class AstExtractor
 
     private static readonly string[] EntryPrefixes = ["EVENT", "COM", "ABLUP", "SHOW_", "USER", "SYSTEM_"];
 
+    private static readonly HashSet<string> CoreSkeletonRoots = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "SYSTEM_TITLE", "TITLE_LOADGAME", "EVENTFIRST", "EVENTLOAD",
+        "SHOW_SHOP", "USERSHOP", "SHOW_USERCOM", "USERCOM", "SYSTEM_AUTOSAVE"
+    };
+
+    private const int MaxDynamicFanoutForSkeleton = 5;
+
     private static readonly HashSet<FunctionCode> StandardPrintCodes =
     [
         FunctionCode.PRINT, FunctionCode.PRINTL, FunctionCode.PRINTW,
@@ -222,11 +230,13 @@ public sealed partial class AstExtractor
             }
 
             var reachable = ComputeReachableFunctions(funcMeta.Keys, callEdges, fn => funcMeta[fn].IsEvent, dynamicCallPrefixes);
+            var skeletonDepths = ComputeSkeletonDepths(funcMeta.Keys, callEdges, dynamicCallPrefixes);
 
             foreach (var (fn, (rel, lineCount, _)) in funcMeta)
             {
                 bool isReach = reachable.Contains(fn);
-                outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ClassifyTier(rel, isReach), lineCount));
+                int? depth = skeletonDepths.TryGetValue(fn, out int d) ? d : null;
+                outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ClassifyTier(rel, isReach, depth), lineCount));
             }
 
             foreach (var label in allLabels)
@@ -234,7 +244,8 @@ public sealed partial class AstExtractor
                 string fn = label.LabelName;
                 string rel = GetRelFile(label.Position);
                 bool isReach = reachable.Contains(fn);
-                TranslationTier ftier = ClassifyTier(rel, isReach);
+                int? depth = skeletonDepths.TryGetValue(fn, out int d) ? d : null;
+                TranslationTier ftier = ClassifyTier(rel, isReach, depth);
                 int totalLines = funcMeta[fn].LineCount;
                 bool splitLarge = totalLines > 300;
 
@@ -724,6 +735,78 @@ public sealed partial class AstExtractor
         return reachable;
     }
 
+    public static Dictionary<string, int> ComputeSkeletonDepths(
+        IEnumerable<string> allFuncs,
+        Dictionary<string, HashSet<string>> callEdges,
+        Dictionary<string, HashSet<string>>? dynamicCallPrefixes = null,
+        int maxDepth = EraTextUtils.CoreSkeletonMaxDepth,
+        int maxDynamicFanout = MaxDynamicFanoutForSkeleton)
+    {
+        var funcSet = new HashSet<string>(allFuncs, StringComparer.OrdinalIgnoreCase);
+        var depths = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        var queue = new Queue<string>();
+
+        var prefixMatches = new Dictionary<string, List<string>>(StringComparer.OrdinalIgnoreCase);
+        if (dynamicCallPrefixes != null)
+        {
+            foreach (var prefixes in dynamicCallPrefixes.Values)
+            {
+                foreach (string p in prefixes)
+                    prefixMatches.TryAdd(p, new List<string>());
+            }
+            if (prefixMatches.Count > 0)
+            {
+                var uniquePrefixes = prefixMatches.Keys.ToArray();
+                foreach (string fn in funcSet)
+                {
+                    foreach (string p in uniquePrefixes)
+                    {
+                        if (fn.StartsWith(p, StringComparison.OrdinalIgnoreCase))
+                            prefixMatches[p].Add(fn);
+                    }
+                }
+            }
+        }
+
+        foreach (string fn in funcSet)
+        {
+            if (CoreSkeletonRoots.Contains(fn) && depths.TryAdd(fn, 0))
+                queue.Enqueue(fn);
+        }
+
+        while (queue.Count > 0)
+        {
+            string cur = queue.Dequeue();
+            int curDepth = depths[cur];
+            if (curDepth >= maxDepth) continue;
+
+            if (callEdges.TryGetValue(cur, out var targets))
+            {
+                foreach (string nxt in targets)
+                {
+                    if (funcSet.Contains(nxt) && depths.TryAdd(nxt, curDepth + 1))
+                        queue.Enqueue(nxt);
+                }
+            }
+
+            if (dynamicCallPrefixes != null && dynamicCallPrefixes.TryGetValue(cur, out var prefixes))
+            {
+                foreach (string p in prefixes)
+                {
+                    if (!prefixMatches.TryGetValue(p, out var matched)) continue;
+                    if (matched.Count == 0 || matched.Count > maxDynamicFanout) continue;
+                    foreach (string nxt in matched)
+                    {
+                        if (depths.TryAdd(nxt, curDepth + 1))
+                            queue.Enqueue(nxt);
+                    }
+                }
+            }
+        }
+
+        return depths;
+    }
+
     private static void AddErbItemIfTranslatable(
         List<ExtractedItem> outItems,
         string payload,
@@ -806,11 +889,13 @@ public sealed partial class AstExtractor
         }
 
         var reachable = ComputeReachableFunctions(funcDefs.Keys, callEdges);
+        var skeletonDepths = ComputeSkeletonDepths(funcDefs.Keys, callEdges);
 
         foreach (var (fn, (rel, flines)) in funcDefs)
         {
             bool isReach = reachable.Contains(fn);
-            TranslationTier ftier = ClassifyTier(rel, isReach);
+            int? depth = skeletonDepths.TryGetValue(fn, out int d) ? d : null;
+            TranslationTier ftier = ClassifyTier(rel, isReach, depth);
             outFuncs.Add(new ExtractedFunction(fn, rel, isReach, ftier, flines.Count));
 
             bool splitLarge = flines.Count > 300;
@@ -928,6 +1013,6 @@ public sealed partial class AstExtractor
     public static string ExtractPlaceholderSignature(string text) =>
         EraTextUtils.ExtractPlaceholderSignature(text);
 
-    public static TranslationTier ClassifyTier(string relFile, bool isReachable) =>
-        EraTextUtils.ClassifyTier(relFile, isReachable);
+    public static TranslationTier ClassifyTier(string relFile, bool isReachable, int? skeletonDepth = null) =>
+        EraTextUtils.ClassifyTier(relFile, isReachable, skeletonDepth);
 }

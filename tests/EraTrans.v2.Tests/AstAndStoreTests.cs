@@ -92,7 +92,7 @@ public sealed class AstAndStoreTests
             var aliveOld = bundle.Functions.Single(f => f.FuncName == "ALIVE_OLD_FUNC");
             var deadOld = bundle.Functions.Single(f => f.FuncName == "DEAD_OLD_FUNC");
             Assert.True(aliveOld.IsReachable);
-            Assert.Equal(TranslationTier.L2_ReachableGameplay, aliveOld.Tier);
+            Assert.Equal(TranslationTier.L1_CoreSkeleton, aliveOld.Tier);
             Assert.False(deadOld.IsReachable);
             Assert.Equal(TranslationTier.L0_DeadOrNoise, deadOld.Tier);
 
@@ -248,13 +248,47 @@ public sealed class AstAndStoreTests
     }
 
     [Fact]
-    public void ClassifyTier_SupportsStandardEraLayoutAndDebugExclusion()
+    public void ClassifyTier_UsesSkeletonDepthWithoutFilenameWhitelist()
     {
-        Assert.Equal(TranslationTier.L1_CoreSkeleton, AstExtractor.ClassifyTier("ERB/SYSTEM/NEWGAME.ERB", true));
-        Assert.Equal(TranslationTier.L1_CoreSkeleton, AstExtractor.ClassifyTier("ERB/SHOP/SHOP.ERB", true));
-        Assert.Equal(TranslationTier.L2_ReachableGameplay, AstExtractor.ClassifyTier("ERB/DEBUG/CONFIG/CONFIG_DATA_EDIT.ERB", true));
-        Assert.Equal(TranslationTier.L3_BulkContentAndKojo, AstExtractor.ClassifyTier("ERB/KOJO/K1.ERB", true));
-        Assert.Equal(TranslationTier.L0_DeadOrNoise, AstExtractor.ClassifyTier("ERB/old_backup/TEST.ERB", false));
+        Assert.Equal(TranslationTier.L1_CoreSkeleton, AstExtractor.ClassifyTier("ERB/ANY_NAME.ERB", true, skeletonDepth: 0));
+        Assert.Equal(TranslationTier.L1_CoreSkeleton, AstExtractor.ClassifyTier("ERB/OPENING.ERB", true, skeletonDepth: 2));
+        Assert.Equal(TranslationTier.L2_ReachableGameplay, AstExtractor.ClassifyTier("ERB/SYSTEM/NEWGAME.ERB", true, skeletonDepth: 3));
+        Assert.Equal(TranslationTier.L2_ReachableGameplay, AstExtractor.ClassifyTier("ERB/SHOP/SHOP.ERB", true, skeletonDepth: null));
+        Assert.Equal(TranslationTier.L2_ReachableGameplay, AstExtractor.ClassifyTier("ERB/DEBUG/CONFIG/CONFIG_DATA_EDIT.ERB", true, skeletonDepth: 1));
+        Assert.Equal(TranslationTier.L3_BulkContentAndKojo, AstExtractor.ClassifyTier("ERB/KOJO/K1.ERB", true, skeletonDepth: 1));
+        Assert.Equal(TranslationTier.L0_DeadOrNoise, AstExtractor.ClassifyTier("ERB/old_backup/TEST.ERB", false, skeletonDepth: 0));
+    }
+
+    [Fact]
+    public void ComputeSkeletonDepths_TracksCoreRootsAndCapsPolymorphicFanout()
+    {
+        var allFuncs = new[]
+        {
+            "EVENTFIRST", "MASTER_MAKE", "SET_MASTER_NAME", "DEEP_SCENE",
+            "EVENTTURNEND", "NIGHT_EVENT",
+            "SCENARIO_1", "SCENARIO_2", "SCENARIO_3", "SCENARIO_4", "SCENARIO_5", "SCENARIO_6"
+        };
+        var callEdges = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["EVENTFIRST"] = new(StringComparer.OrdinalIgnoreCase) { "MASTER_MAKE" },
+            ["MASTER_MAKE"] = new(StringComparer.OrdinalIgnoreCase) { "SET_MASTER_NAME" },
+            ["SET_MASTER_NAME"] = new(StringComparer.OrdinalIgnoreCase) { "DEEP_SCENE" },
+            ["EVENTTURNEND"] = new(StringComparer.OrdinalIgnoreCase) { "NIGHT_EVENT" }
+        };
+        var dynPrefixes = new Dictionary<string, HashSet<string>>(StringComparer.OrdinalIgnoreCase)
+        {
+            ["EVENTFIRST"] = new(StringComparer.OrdinalIgnoreCase) { "SCENARIO_" }
+        };
+
+        var depths = AstExtractor.ComputeSkeletonDepths(allFuncs, callEdges, dynPrefixes);
+
+        Assert.Equal(0, depths["EVENTFIRST"]);
+        Assert.Equal(1, depths["MASTER_MAKE"]);
+        Assert.Equal(2, depths["SET_MASTER_NAME"]);
+        Assert.False(depths.ContainsKey("DEEP_SCENE"));
+        Assert.False(depths.ContainsKey("EVENTTURNEND"));
+        Assert.False(depths.ContainsKey("NIGHT_EVENT"));
+        Assert.False(depths.ContainsKey("SCENARIO_1"));
     }
 
     [Fact]

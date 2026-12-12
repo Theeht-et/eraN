@@ -154,15 +154,13 @@ public static partial class EraTextUtils
             .OrderBy(v => v, StringComparer.Ordinal));
     }
 
-    public static TranslationTier ClassifyTier(string relFile, bool isReachable)
+    public const int CoreSkeletonMaxDepth = 2;
+
+    public static TranslationTier ClassifyTier(string relFile, bool isReachable, int? skeletonDepth = null)
     {
         string norm = relFile.Replace('\\', '/');
-        if (!isReachable && (norm.Contains("OLD FILE", StringComparison.OrdinalIgnoreCase) ||
-                             norm.Contains("old_", StringComparison.OrdinalIgnoreCase) ||
-                             norm.Contains("_backup", StringComparison.OrdinalIgnoreCase)))
-        {
+        if (!isReachable)
             return TranslationTier.L0_DeadOrNoise;
-        }
 
         if (norm.StartsWith("CSV/", StringComparison.OrdinalIgnoreCase))
         {
@@ -172,15 +170,6 @@ public static partial class EraTextUtils
                 : TranslationTier.L1_CoreSkeleton;
         }
 
-        if (norm.Contains("02_TitlePage", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("03_System", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("04_NewGame", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("07_Shop", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("01_Function", StringComparison.OrdinalIgnoreCase))
-        {
-            return TranslationTier.L1_CoreSkeleton;
-        }
-
         if (norm.Contains("口上", StringComparison.Ordinal) ||
             norm.Contains("初期セット", StringComparison.Ordinal) ||
             norm.Contains("/KOJO", StringComparison.OrdinalIgnoreCase))
@@ -188,27 +177,16 @@ public static partial class EraTextUtils
             return TranslationTier.L3_BulkContentAndKojo;
         }
 
-        if (isReachable && !norm.Contains("/DEBUG/", StringComparison.OrdinalIgnoreCase))
+        if (norm.Contains("/DEBUG/", StringComparison.OrdinalIgnoreCase))
         {
-            string fileStem = Path.GetFileNameWithoutExtension(norm);
-            if ((norm.Contains("/SYSTEM/", StringComparison.OrdinalIgnoreCase) &&
-                 !norm.Contains("/EVENT_DAILY/", StringComparison.OrdinalIgnoreCase)) ||
-                fileStem.Equals("SHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.Equals("SHOP_LIFE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.Equals("SHOP_SLG", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("TITLE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("SYSTEM_TITLE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("NEWGAME", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("NEWLOOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("SHOW_SHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("USERSHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("START_MESSAGE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("CONFIG", StringComparison.OrdinalIgnoreCase))
-            {
-                return TranslationTier.L1_CoreSkeleton;
-            }
+            return TranslationTier.L2_ReachableGameplay;
         }
 
-        return isReachable ? TranslationTier.L2_ReachableGameplay : TranslationTier.L0_DeadOrNoise;
+        if (skeletonDepth is int depth && depth <= CoreSkeletonMaxDepth)
+        {
+            return TranslationTier.L1_CoreSkeleton;
+        }
+
+        return TranslationTier.L2_ReachableGameplay;
     }
 }
