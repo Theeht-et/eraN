@@ -1,4 +1,4 @@
-﻿using MinorShift.Emuera.GameView;
+using MinorShift.Emuera.GameView;
 using MinorShift.Emuera.Runtime.Config;
 using MinorShift.Emuera.Runtime.Script;
 using MinorShift.Emuera.Runtime.Script.Data;
@@ -370,6 +370,63 @@ internal sealed partial class Process(IConsoleOutput view)
 		vEvaluator.ResetData();
 		state = originalState;
 		state.Begin(BeginType.TITLE);
+	}
+
+	internal bool CallAndRunFunction(string functionName, IReadOnlyList<string>? inputs = null, Action<string>? onError = null, Action? onResume = null, Action? afterIntoFunction = null)
+	{
+		state = originalState;
+		state.ClearFunctionList();
+		state.lineCount = 0;
+		startTime.Restart();
+		skipPrint = false;
+
+		CalledFunction call = CalledFunction.CallFunction(this, functionName, null)
+			?? CalledFunction.CallEventFunction(this, functionName, null);
+		if (call == null)
+			return false;
+
+		state.IntoFunction(call, null, null);
+		afterIntoFunction?.Invoke();
+		int inputIdx = 0;
+		while (true)
+		{
+			try
+			{
+				methodStack = 0;
+				onResume?.Invoke();
+				runScriptProc();
+			}
+			catch (Exception ec)
+			{
+				LogicalLine currentLine = state.ErrorLine;
+				if (currentLine != null && currentLine is NullLine)
+					currentLine = null;
+				string errMsg = currentLine?.Position is { } pos
+					? $"{pos.Filename}:{pos.LineNo} {ec.Message}"
+					: ec.Message;
+				if (onError != null) onError(errMsg);
+				else console.PrintError(errMsg);
+				break;
+			}
+
+			if (state.ScriptEnd)
+				break;
+
+			if (!console.IsRunning)
+			{
+				if (inputs != null && inputIdx < inputs.Count)
+				{
+					string val = inputs[inputIdx++];
+					if (long.TryParse(val, out long num))
+						InputInteger(num);
+					else
+						InputString(val);
+					continue;
+				}
+				break;
+			}
+		}
+		return true;
 	}
 
 	public void UpdateCheckInfiniteLoopState()

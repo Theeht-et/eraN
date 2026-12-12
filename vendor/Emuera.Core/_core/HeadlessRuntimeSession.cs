@@ -304,12 +304,13 @@ internal sealed class HeadlessRuntimeConsole : IConsoleOutput
 /// <summary>
 /// 无头 Emuera 运行时会话：支持加载游戏、启动标题、单步/批量输入、以及基于 MemoryStream 的内存快照与恢复。
 /// </summary>
-public sealed class HeadlessRuntimeSession : IDisposable
+public sealed partial class HeadlessRuntimeSession : IDisposable
 {
     private static object EngineLock => MinorShift.Emuera.Analysis.EmueraAnalyzer.Gate;
     private HeadlessRuntimeConsole? _console;
     private EProcess? _process;
     private bool _initialized;
+    private string? _gameDirectory;
 
     public bool Initialize(string gameDirectory)
     {
@@ -318,6 +319,7 @@ public sealed class HeadlessRuntimeSession : IDisposable
 
         lock (EngineLock)
         {
+            _gameDirectory = Path.GetFullPath(gameDirectory);
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
             CultureInfo.DefaultThreadCurrentCulture = CultureInfo.InvariantCulture;
@@ -334,6 +336,8 @@ public sealed class HeadlessRuntimeSession : IDisposable
             Program.ErbDir = CaseInsensitivePath.Resolve(Program.ErbDir);
 
             ConfigData.Instance.LoadConfig();
+            ConfigData.Instance.GetConfigItem(ConfigCode.IgnoreUncalledFunction).SetValue(false);
+            Config.SetConfig(ConfigData.Instance);
             JSONConfig.Load();
             Lang.LoadLanguageFiles();
             Lang.SetLanguage();
