@@ -30,6 +30,13 @@ public sealed record FormSegment(
     IReadOnlyList<FormSegment>? ThenSegments = null,
     IReadOnlyList<FormSegment>? ElseSegments = null);
 
+public sealed record FormTextSegmentSpan(
+    string Text,
+    SourceSpan AbsoluteSpan,
+    SourceSpan RelativeSpan,
+    bool IsInConditional,
+    string? BranchRole = null);
+
 public sealed record FormParseResult(
     IReadOnlyList<FormSegment> Segments,
     bool HasUnclosedPercent,
@@ -81,6 +88,65 @@ public static class EraFormParser
                 sb.Append(seg.RawText);
         }
         return sb.ToString();
+    }
+
+    /// <summary>
+    /// 联动 EraLineSpanScanner：将 FORM 负载中的每个纯文本片段（含 \@cond?then#else\@ 分支内文本）
+    /// 映射为源码行内的绝对字符区间 [baseOffset + Start, baseOffset + End)。
+    /// </summary>
+    public static IReadOnlyList<FormTextSegmentSpan> ExtractTextSpans(
+        string? text,
+        int baseOffset = 0,
+        bool includeConditionalBranches = true)
+    {
+        if (string.IsNullOrEmpty(text))
+            return [];
+
+        var parsed = Parse(text);
+        if (parsed.Segments.Count == 0)
+            return [];
+
+        var result = new List<FormTextSegmentSpan>();
+        CollectTextSpans(parsed.Segments, baseOffset, includeConditionalBranches, isInConditional: false, branchRole: null, result);
+        return result;
+    }
+
+    private static void CollectTextSpans(
+        IReadOnlyList<FormSegment> segments,
+        int baseOffset,
+        bool includeConditionalBranches,
+        bool isInConditional,
+        string? branchRole,
+        List<FormTextSegmentSpan> output)
+    {
+        foreach (var seg in segments)
+        {
+            if (seg.Kind == FormSegmentKind.Text)
+            {
+                if (seg.End > seg.Start)
+                {
+                    output.Add(new FormTextSegmentSpan(
+                        Text: seg.RawText,
+                        AbsoluteSpan: new SourceSpan(baseOffset + seg.Start, baseOffset + seg.End),
+                        RelativeSpan: new SourceSpan(seg.Start, seg.End),
+                        IsInConditional: isInConditional,
+                        BranchRole: branchRole));
+                }
+            }
+            else if (seg.Kind == FormSegmentKind.Conditional && includeConditionalBranches)
+            {
+                if (seg.ThenSegments is { Count: > 0 })
+                {
+                    string nextRole = string.IsNullOrEmpty(branchRole) ? "then" : $"{branchRole}.then";
+                    CollectTextSpans(seg.ThenSegments, baseOffset, includeConditionalBranches, isInConditional: true, nextRole, output);
+                }
+                if (seg.ElseSegments is { Count: > 0 })
+                {
+                    string nextRole = string.IsNullOrEmpty(branchRole) ? "else" : $"{branchRole}.else";
+                    CollectTextSpans(seg.ElseSegments, baseOffset, includeConditionalBranches, isInConditional: true, nextRole, output);
+                }
+            }
+        }
     }
 
     private static List<FormSegment> ParseRange(
@@ -410,7 +476,7 @@ public static class EraFormParser
 
             if (c == '\\' && i + 1 < end && s[i + 1] == '@')
             {
-                if (nestedTernary == 0 && IsTernaryNestedOpen(s, qIdx + 1, i))
+                if (IsTernaryNestedOpen(s, start, i))
                     nestedTernary++;
                 else if (nestedTernary > 0)
                     nestedTernary--;

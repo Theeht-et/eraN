@@ -67,15 +67,6 @@ internal static partial class EraSafetyRules
         return false;
     }
 
-    internal static string StripInlineComment(string line)
-    {
-        bool inQuotes = false;
-        for (int i = 0; i < line.Length; i++)
-        {
-            char c = line[i];
-            if (c == '"' && (i == 0 || line[i - 1] != '\\')) inQuotes = !inQuotes;
-            else if (c == ';' && !inQuotes) return line[..i];
-        }
-        return line;
-    }
+    internal static string StripInlineComment(string line) =>
+        EraTrans.Core.Text.EraLineSpanScanner.StripInlineComment(line);
 }
