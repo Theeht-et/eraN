@@ -307,6 +307,7 @@ internal sealed class HeadlessRuntimeConsole : IConsoleOutput
 public sealed partial class HeadlessRuntimeSession : IDisposable
 {
     private static object EngineLock => MinorShift.Emuera.Analysis.EmueraAnalyzer.Gate;
+    private GlobalStatic.ScopeHandle? _globalScope;
     private HeadlessRuntimeConsole? _console;
     private EProcess? _process;
     private bool _initialized;
@@ -319,6 +320,8 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
 
         lock (EngineLock)
         {
+            _globalScope?.Dispose();
+            _globalScope = GlobalStatic.OpenScope();
             _gameDirectory = Path.GetFullPath(gameDirectory);
             Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
@@ -363,6 +366,7 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
         EnsureReady();
         lock (EngineLock)
         {
+            using var _ = _globalScope?.Enter();
             _console!.BeginNewStep();
             _process!.BeginTitle();
             _process.DoScript();
@@ -375,6 +379,7 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
         EnsureReady();
         lock (EngineLock)
         {
+            using var _ = _globalScope?.Enter();
             _console!.BeginNewStep();
             _process!.InputInteger(value);
             _process.DoScript();
@@ -387,6 +392,7 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
         EnsureReady();
         lock (EngineLock)
         {
+            using var _ = _globalScope?.Enter();
             _console!.BeginNewStep();
             _process!.InputString(value);
             _process.DoScript();
@@ -399,6 +405,7 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
         EnsureReady();
         lock (EngineLock)
         {
+            using var _ = _globalScope?.Enter();
             var vData = GlobalStatic.VEvaluator.VariableData;
             using var ms = new MemoryStream();
             using (var writer = new EraDataWriter(ms, leaveOpen: true))
@@ -415,6 +422,7 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
         ArgumentNullException.ThrowIfNull(snapshot);
         lock (EngineLock)
         {
+            using var _ = _globalScope?.Enter();
             var vData = GlobalStatic.VEvaluator.VariableData;
             using var ms = new MemoryStream(snapshot, writable: false);
             using var reader = new EraDataReader(ms, leaveOpen: true);
@@ -450,8 +458,12 @@ public sealed partial class HeadlessRuntimeSession : IDisposable
     {
         lock (EngineLock)
         {
-            GlobalStatic.Process = null;
-            GlobalStatic.Console = null;
+            _globalScope?.Dispose();
+            _globalScope = null;
+            ParserMediator.ClearWarningList();
+            ParserMediator.Initialize(null);
+            Preload.Clear();
+            MinorShift.Emuera.UI.FontFactory.ClearFont();
             _console?.Dispose();
             _console = null;
             _process = null;

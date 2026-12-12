@@ -40,6 +40,9 @@ public static class EmueraAnalyzer
 
 		lock (Gate)
 		{
+			using var scope = GlobalStatic.OpenScope();
+			try
+			{
 			var sw = Stopwatch.StartNew();
 
 			if (!encodingProviderRegistered)
@@ -119,15 +122,15 @@ public static class EmueraAnalyzer
 				Diagnostics = result,
 				FileCount = files.Count,
 			};
-			try
-			{
-				onAnalyzed?.Invoke(analysisResult, process, GlobalStatic.LabelDictionary, GlobalStatic.ConstantData);
+			onAnalyzed?.Invoke(analysisResult, process, GlobalStatic.LabelDictionary, GlobalStatic.ConstantData);
+			return analysisResult;
 			}
 			finally
 			{
-				GlobalStatic.Process = null;
+				ParserMediator.ClearWarningList();
+				ParserMediator.Initialize(null);
+				Preload.Clear();
 			}
-			return analysisResult;
 		}
 	}
 
