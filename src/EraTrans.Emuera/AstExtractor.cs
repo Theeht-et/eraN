@@ -1,7 +1,7 @@
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using EraTrans.Core.Models;
+using EraTrans.Core.Text;
 using MinorShift.Emuera.Analysis;
 using MinorShift.Emuera.Runtime.Script.Data;
 using MinorShift.Emuera.Runtime.Script.Statements;
@@ -10,37 +10,6 @@ using MinorShift.Emuera.Runtime.Script.Statements.Function;
 using MinorShift.Emuera.Runtime.Utils;
 
 namespace EraTrans.Emuera;
-
-public sealed record ExtractedFunction(
-    string FuncName,
-    string RelFile,
-    bool IsReachable,
-    TranslationTier Tier,
-    int LineCount
-);
-
-public sealed record ExtractedItem(
-    string TextHash,
-    string Original,
-    TranslationTier Tier,
-    TextStage Stage,
-    string PlaceholderSig,
-    string RelFile,
-    string FuncName,
-    int LineNo,
-    int SpanStart,
-    int SpanEnd,
-    string CommandKind,
-    IReadOnlyList<string> BranchPath,
-    string? CsvField,
-    string? BlockLabel = null
-);
-
-public sealed record ExtractionBundle(
-    IReadOnlyList<ExtractedFunction> Functions,
-    IReadOnlyList<ExtractedItem> Items,
-    ExtractionDiagnostics? Diagnostics = null
-);
 
 public sealed partial class AstExtractor
 {
@@ -52,11 +21,6 @@ public sealed partial class AstExtractor
     };
 
     private static readonly string[] EntryPrefixes = ["EVENT", "COM", "ABLUP", "SHOW_", "USER", "SYSTEM_"];
-
-    private static readonly HashSet<string> SkippedCsvFiles = new(StringComparer.OrdinalIgnoreCase)
-    {
-        "_REPLACE", "VARIABLESIZE", "_DEFAULT", "_FIXED"
-    };
 
     private static readonly HashSet<FunctionCode> StandardPrintCodes =
     [
@@ -97,21 +61,6 @@ public sealed partial class AstExtractor
         FunctionCode.ENDLIST, FunctionCode.ENDDATA
     ];
 
-    [GeneratedRegex(@"[\u3040-\u309f\u30a0-\u30ff\u4e00-\u9fff]")]
-    private static partial Regex JapaneseCharRegex();
-
-    [GeneratedRegex(@"^[\s\u3000│┃─━┌┐└┘├┤┬┴┼╭╮╯╰／＼＿￣｜─\-_=+*#.:,;!?^~`'""()\[\]{}<>/\\|]+$")]
-    private static partial Regex AsciiArtOnlyRegex();
-
-    [GeneratedRegex(@"%[^%]+%|\{[^}]+\}|\\@[^@]+\\@")]
-    private static partial Regex PlaceholderRegex();
-
-    [GeneratedRegex(@"""[^""]*""")]
-    private static partial Regex QuotedLiteralInPlaceholderRegex();
-
-    [GeneratedRegex(@"%[^%]+%|\{[^}]+\}")]
-    private static partial Regex NestedPlaceholderRegex();
-
     [GeneratedRegex(@"^@([A-Za-z0-9_\u3000-\u9fff\uff00-\uffef]+)")]
     private static partial Regex FuncDefRegex();
 
@@ -124,18 +73,13 @@ public sealed partial class AstExtractor
     [GeneratedRegex(@"^(PRINT(?:FORM|FORMW|FORML|FORMLC|PLAINFORM|PLAIN|SINGLEFORM|SINGLE|BUTTONLC|BUTTONC|BUTTON|W|L|C|S|V|D|K|DATA|DATAL)?|HTML_PRINT|DRAWLINEFORM|REUSELASTLINE|DATAFORM|DATA)\b(.*)$", RegexOptions.IgnoreCase)]
     private static partial Regex PrintCmdRegex();
 
-    static AstExtractor()
-    {
-        Encoding.RegisterProvider(CodePagesEncodingProvider.Instance);
-    }
-
     public ExtractionBundle ExtractFromGame(string gameDirectory)
     {
         if (!Directory.Exists(gameDirectory))
             throw new DirectoryNotFoundException($"Game directory not found: {gameDirectory}");
 
-        string erbRoot = ResolveSubDir(gameDirectory, "ERB");
-        string csvRoot = ResolveSubDir(gameDirectory, "CSV");
+        string erbRoot = EraTextUtils.ResolveSubDir(gameDirectory, "ERB");
+        string csvRoot = EraTextUtils.ResolveSubDir(gameDirectory, "CSV");
 
         var outFuncs = new List<ExtractedFunction>();
         var outItems = new List<ExtractedItem>();
@@ -154,7 +98,7 @@ public sealed partial class AstExtractor
 
         if (Directory.Exists(csvRoot))
         {
-            ExtractCsvEntries(gameDirectory, csvRoot, outItems);
+            CsvExtractor.ExtractCsvEntries(gameDirectory, csvRoot, outItems);
         }
 
         return new ExtractionBundle(outFuncs, outItems, lastDiagnostics);
@@ -175,7 +119,7 @@ public sealed partial class AstExtractor
         {
             if (!lineCache.TryGetValue(fullPath, out var lines))
             {
-                lines = File.Exists(fullPath) ? ReadGameLines(fullPath) : [];
+                lines = File.Exists(fullPath) ? EraTextUtils.ReadGameLines(fullPath) : [];
                 lineCache[fullPath] = lines;
             }
             return lines;
@@ -197,7 +141,7 @@ public sealed partial class AstExtractor
 
             string fullPath = Path.Combine(erbRoot, trimmed);
             if (!File.Exists(fullPath))
-                fullPath = ResolveCaseInsensitivePath(erbRoot, trimmed);
+                fullPath = EraTextUtils.ResolveCaseInsensitivePath(erbRoot, trimmed);
             return fullPath;
         }
 
@@ -438,7 +382,7 @@ public sealed partial class AstExtractor
                         {
                             foreach (var a in argSpans)
                             {
-                                if (!JapaneseCharRegex().IsMatch(a.Payload) || IsNoiseOrAsciiArt(a.Payload))
+                                if (!EraTextUtils.JapaneseCharRegex().IsMatch(a.Payload) || IsNoiseOrAsciiArt(a.Payload))
                                     continue;
                                 if (safeCallMap.TryGetValue(callee, out var safeIdx) && safeIdx.Contains(a.ArgIndex))
                                 {
@@ -472,7 +416,7 @@ public sealed partial class AstExtractor
                     {
                         foreach (var sp in retSpans)
                         {
-                            if (!JapaneseCharRegex().IsMatch(sp.Payload) || IsNoiseOrAsciiArt(sp.Payload))
+                            if (!EraTextUtils.JapaneseCharRegex().IsMatch(sp.Payload) || IsNoiseOrAsciiArt(sp.Payload))
                                 continue;
                             safeReturnTextCount++;
                             AddErbItemIfTranslatable(
@@ -793,7 +737,7 @@ public sealed partial class AstExtractor
         IReadOnlyList<string> branchPath,
         string? blockLabel)
     {
-        if (string.IsNullOrEmpty(payload) || !JapaneseCharRegex().IsMatch(payload))
+        if (string.IsNullOrEmpty(payload) || !EraTextUtils.JapaneseCharRegex().IsMatch(payload))
             return;
 
         bool isNoise = IsNoiseOrAsciiArt(payload);
@@ -834,7 +778,7 @@ public sealed partial class AstExtractor
             funcDefs[curFunc] = (rel, new List<(int, string)>());
             callEdges.TryAdd(curFunc, new HashSet<string>(StringComparer.OrdinalIgnoreCase));
 
-            string[] lines = ReadGameLines(file);
+            string[] lines = EraTextUtils.ReadGameLines(file);
             for (int i = 0; i < lines.Length; i++)
             {
                 string raw = lines[i];
@@ -925,148 +869,6 @@ public sealed partial class AstExtractor
         }
     }
 
-    private static void ExtractCsvEntries(string gameDirectory, string csvRoot, List<ExtractedItem> outItems)
-    {
-        foreach (string file in Directory.EnumerateFiles(csvRoot, "*.csv", new EnumerationOptions { RecurseSubdirectories = true, MatchCasing = MatchCasing.CaseInsensitive }))
-        {
-            string fileStem = Path.GetFileNameWithoutExtension(file).ToUpperInvariant();
-            if (SkippedCsvFiles.Contains(fileStem))
-                continue;
-
-            string rel = Path.GetRelativePath(gameDirectory, file).Replace('\\', '/');
-            TranslationTier csvTier = ClassifyTier(rel, isReachable: true);
-            bool isChara = fileStem.StartsWith("CHARA", StringComparison.OrdinalIgnoreCase) ||
-                           rel.Contains("/Chara/", StringComparison.OrdinalIgnoreCase);
-            bool isGameBase = string.Equals(fileStem, "GAMEBASE", StringComparison.OrdinalIgnoreCase);
-            string charaNo = ExtractCharaNo(fileStem);
-
-            string[] lines = ReadGameLines(file);
-            for (int i = 0; i < lines.Length; i++)
-            {
-                string raw = lines[i];
-                int semi = raw.IndexOf(';');
-                string withoutComment = semi >= 0 ? raw[..semi] : raw;
-                string trimmed = withoutComment.Trim();
-                if (string.IsNullOrEmpty(trimmed))
-                    continue;
-
-                string[] cols = trimmed.Split(',');
-                if (cols.Length < 2)
-                    continue;
-
-                string col0 = cols[0].Trim();
-                if (isChara)
-                {
-                    if (col0 is "番号" or "NO")
-                    {
-                        charaNo = cols[1].Trim();
-                        continue;
-                    }
-
-                    (string fieldName, string value)? charaEntry = col0 switch
-                    {
-                        "名前" or "NAME" => ("NAME", cols[1].Trim()),
-                        "呼び名" or "CALLNAME" => ("CALLNAME", cols[1].Trim()),
-                        "あだ名" or "NICKNAME" => ("NICKNAME", cols[1].Trim()),
-                        "主人の呼び方" or "MASTERNAME" => ("MASTERNAME", cols[1].Trim()),
-                        "CSTR" when cols.Length >= 3 => ($"CSTR:{cols[1].Trim()}", cols[2].Trim()),
-                        _ => null
-                    };
-
-                    if (charaEntry == null || !JapaneseCharRegex().IsMatch(charaEntry.Value.value))
-                        continue;
-
-                    string val = charaEntry.Value.value;
-                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
-                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
-                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"CHARA:{charaNo}:{charaEntry.Value.fieldName}");
-                }
-                else if (isGameBase)
-                {
-                    if (col0 is not ("タイトル" or "TITLE" or "作者" or "AUTHOR"))
-                        continue;
-
-                    string val = cols[1].Trim();
-                    if (!JapaneseCharRegex().IsMatch(val))
-                        continue;
-
-                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
-                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
-                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"GAMEBASE:{col0}");
-                }
-                else
-                {
-                    string val = cols[1].Trim();
-                    if (!JapaneseCharRegex().IsMatch(val))
-                        continue;
-
-                    int spanStart = raw.IndexOf(val, StringComparison.Ordinal);
-                    int spanEnd = spanStart >= 0 ? spanStart + val.Length : val.Length;
-                    AddCsvItem(outItems, val, csvTier, rel, i + 1, Math.Max(0, spanStart), spanEnd, $"{fileStem}:{col0}");
-                }
-            }
-        }
-    }
-
-    private static void AddCsvItem(
-        List<ExtractedItem> outItems,
-        string value,
-        TranslationTier tier,
-        string rel,
-        int lineNo,
-        int spanStart,
-        int spanEnd,
-        string csvField)
-    {
-        bool isNoise = IsNoiseOrAsciiArt(value);
-        outItems.Add(new ExtractedItem(
-            TextHash: ComputeTextHash(value),
-            Original: value,
-            Tier: isNoise ? TranslationTier.L0_DeadOrNoise : tier,
-            Stage: isNoise ? TextStage.Ignored : TextStage.Pending,
-            PlaceholderSig: ExtractPlaceholderSignature(value),
-            RelFile: rel,
-            FuncName: "__CSV__",
-            LineNo: lineNo,
-            SpanStart: spanStart,
-            SpanEnd: spanEnd,
-            CommandKind: "CSV",
-            BranchPath: Array.Empty<string>(),
-            CsvField: csvField
-        ));
-    }
-
-    private static string ExtractCharaNo(string fileStem)
-    {
-        var sb = new StringBuilder();
-        foreach (char c in fileStem)
-        {
-            if (char.IsDigit(c)) sb.Append(c);
-            else if (sb.Length > 0) break;
-        }
-        return sb.Length > 0 ? sb.ToString() : fileStem;
-    }
-
-    private static string ResolveCaseInsensitivePath(string root, string relPath)
-    {
-        string current = root;
-        foreach (string part in relPath.Split(['/', '\\'], StringSplitOptions.RemoveEmptyEntries))
-        {
-            string direct = Path.Combine(current, part);
-            if (File.Exists(direct) || Directory.Exists(direct))
-            {
-                current = direct;
-                continue;
-            }
-            string? match = Directory.EnumerateFileSystemEntries(current)
-                .FirstOrDefault(e => string.Equals(Path.GetFileName(e), part, StringComparison.OrdinalIgnoreCase));
-            if (match == null)
-                return Path.Combine(root, relPath);
-            current = match;
-        }
-        return current;
-    }
-
     private static bool UpdateBranchStack(string s, Stack<string> stack, bool trackTopBlock, ref string? currentBlock)
     {
         if (s.StartsWith("IF ", StringComparison.OrdinalIgnoreCase))
@@ -1114,168 +916,18 @@ public sealed partial class AstExtractor
         return false;
     }
 
-    private static string ResolveSubDir(string root, string target)
-    {
-        string direct = Path.Combine(root, target);
-        if (Directory.Exists(direct)) return direct;
-        return Directory.EnumerateDirectories(root)
-            .FirstOrDefault(d => string.Equals(Path.GetFileName(d), target, StringComparison.OrdinalIgnoreCase))
-            ?? direct;
-    }
-
-    private static readonly UTF8Encoding StrictUtf8 = new(encoderShouldEmitUTF8Identifier: false, throwOnInvalidBytes: true);
-
-    private static string[] ReadGameLines(string path)
-    {
-        byte[] bytes = File.ReadAllBytes(path);
-        string content;
-        if (bytes.Length >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF)
-        {
-            content = Encoding.UTF8.GetString(bytes, 3, bytes.Length - 3);
-        }
-        else if (bytes.Length >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE)
-        {
-            content = Encoding.Unicode.GetString(bytes, 2, bytes.Length - 2);
-        }
-        else if (bytes.Length >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF)
-        {
-            content = Encoding.BigEndianUnicode.GetString(bytes, 2, bytes.Length - 2);
-        }
-        else
-        {
-            try
-            {
-                content = StrictUtf8.GetString(bytes);
-            }
-            catch (DecoderFallbackException)
-            {
-                content = Encoding.GetEncoding(932).GetString(bytes);
-            }
-        }
-        return content.Split(["\r\n", "\n"], StringSplitOptions.None);
-    }
-
     public static IReadOnlyList<string> BuildCollapsedBranchPath(IEnumerable<string> activeBranchStack) =>
-        activeBranchStack
-            .Where(b => !string.IsNullOrWhiteSpace(b))
-            .Select(b => b.Trim())
-            .ToArray();
+        EraTextUtils.BuildCollapsedBranchPath(activeBranchStack);
 
-    public static bool IsNoiseOrAsciiArt(string text)
-    {
-        if (string.IsNullOrWhiteSpace(text)) return true;
-        string trimmed = text.Trim();
-        if (!JapaneseCharRegex().IsMatch(trimmed)) return true;
-        return AsciiArtOnlyRegex().IsMatch(trimmed);
-    }
+    public static bool IsNoiseOrAsciiArt(string text) =>
+        EraTextUtils.IsNoiseOrAsciiArt(text);
 
-    public static string ComputeTextHash(string original)
-    {
-        byte[] bytes = SHA1.HashData(Encoding.UTF8.GetBytes(original));
-        return Convert.ToHexString(bytes)[..16].ToLowerInvariant();
-    }
+    public static string ComputeTextHash(string original) =>
+        EraTextUtils.ComputeTextHash(original);
 
-    public static string ExtractPlaceholderSignature(string text)
-    {
-        var matches = PlaceholderRegex().Matches(text);
-        if (matches.Count == 0) return string.Empty;
-        return string.Join("|", matches
-            .Select(m => NormalizePlaceholderToken(m.Value))
-            .OrderBy(v => v, StringComparer.Ordinal));
-    }
+    public static string ExtractPlaceholderSignature(string text) =>
+        EraTextUtils.ExtractPlaceholderSignature(text);
 
-    private static string NormalizePlaceholderToken(string token)
-    {
-        if (token.StartsWith(@"\@", StringComparison.Ordinal) && token.EndsWith(@"\@", StringComparison.Ordinal) && token.Length >= 4)
-        {
-            string inner = token[2..^2];
-            int qIdx = inner.IndexOf('?');
-            if (qIdx >= 0)
-            {
-                string cond = inner[..qIdx].Trim();
-                string rest = inner[(qIdx + 1)..];
-                int hashIdx = rest.IndexOf('#');
-                if (hashIdx >= 0)
-                {
-                    string tNested = ExtractNestedPlaceholders(rest[..hashIdx]);
-                    string fNested = ExtractNestedPlaceholders(rest[(hashIdx + 1)..]);
-                    return $@"\@{cond}?{tNested}#{fNested}\@";
-                }
-                else
-                {
-                    string tNested = ExtractNestedPlaceholders(rest);
-                    return $@"\@{cond}?{tNested}\@";
-                }
-            }
-        }
-
-        return QuotedLiteralInPlaceholderRegex().Replace(token, "\"\"");
-    }
-
-    private static string ExtractNestedPlaceholders(string branch)
-    {
-        var nested = NestedPlaceholderRegex().Matches(branch);
-        if (nested.Count == 0) return string.Empty;
-        return string.Join(",", nested
-            .Select(m => QuotedLiteralInPlaceholderRegex().Replace(m.Value, "\"\""))
-            .OrderBy(v => v, StringComparer.Ordinal));
-    }
-
-    public static TranslationTier ClassifyTier(string relFile, bool isReachable)
-    {
-        string norm = relFile.Replace('\\', '/');
-        if (!isReachable && (norm.Contains("OLD FILE", StringComparison.OrdinalIgnoreCase) ||
-                             norm.Contains("old_", StringComparison.OrdinalIgnoreCase) ||
-                             norm.Contains("_backup", StringComparison.OrdinalIgnoreCase)))
-        {
-            return TranslationTier.L0_DeadOrNoise;
-        }
-
-        if (norm.StartsWith("CSV/", StringComparison.OrdinalIgnoreCase))
-        {
-            return norm.EndsWith("Str.csv", StringComparison.OrdinalIgnoreCase) ||
-                   norm.Contains("/Chara", StringComparison.OrdinalIgnoreCase)
-                ? TranslationTier.L3_BulkContentAndKojo
-                : TranslationTier.L1_CoreSkeleton;
-        }
-
-        if (norm.Contains("02_TitlePage", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("03_System", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("04_NewGame", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("07_Shop", StringComparison.OrdinalIgnoreCase) ||
-            norm.Contains("01_Function", StringComparison.OrdinalIgnoreCase))
-        {
-            return TranslationTier.L1_CoreSkeleton;
-        }
-
-        if (norm.Contains("口上", StringComparison.Ordinal) ||
-            norm.Contains("初期セット", StringComparison.Ordinal) ||
-            norm.Contains("/KOJO", StringComparison.OrdinalIgnoreCase))
-        {
-            return TranslationTier.L3_BulkContentAndKojo;
-        }
-
-        if (isReachable && !norm.Contains("/DEBUG/", StringComparison.OrdinalIgnoreCase))
-        {
-            string fileStem = Path.GetFileNameWithoutExtension(norm);
-            if ((norm.Contains("/SYSTEM/", StringComparison.OrdinalIgnoreCase) &&
-                 !norm.Contains("/EVENT_DAILY/", StringComparison.OrdinalIgnoreCase)) ||
-                fileStem.Equals("SHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.Equals("SHOP_LIFE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.Equals("SHOP_SLG", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("TITLE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("SYSTEM_TITLE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("NEWGAME", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("NEWLOOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("SHOW_SHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("USERSHOP", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("START_MESSAGE", StringComparison.OrdinalIgnoreCase) ||
-                fileStem.StartsWith("CONFIG", StringComparison.OrdinalIgnoreCase))
-            {
-                return TranslationTier.L1_CoreSkeleton;
-            }
-        }
-
-        return isReachable ? TranslationTier.L2_ReachableGameplay : TranslationTier.L0_DeadOrNoise;
-    }
+    public static TranslationTier ClassifyTier(string relFile, bool isReachable) =>
+        EraTextUtils.ClassifyTier(relFile, isReachable);
 }
